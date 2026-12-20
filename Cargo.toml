@@ -20,6 +20,9 @@ scraper = "0.22"
 # Icon decode/resize/re-encode to PNG.
 image = "0.25"
 dirs = "6"
+# /proc scanning and kill(2) for stopping a running host process
+# on uninstall (core.rs). Already in the tree transitively.
+libc = "0.2"
 
 [profile.release]
 lto = true

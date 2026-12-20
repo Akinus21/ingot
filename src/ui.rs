@@ -396,7 +396,7 @@ fn confirm_uninstall(state: &Rc<State>, stack: &gtk4::Stack, slug: &str) {
         .unwrap_or_else(|| slug.to_string());
     let dialog = adw::AlertDialog::new(
         Some(&format!("Uninstall {}?", name)),
-        Some("This removes the launcher and deletes all of the app's local data (logins, storage, settings)."),
+        Some("This stops the app if it is running, removes its launcher, autostart entry, and icons, and deletes all of the app's local data (logins, storage, settings)."),
     );
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("uninstall", "Uninstall");

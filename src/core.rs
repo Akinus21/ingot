@@ -757,10 +757,140 @@ pub fn set_flag(slug: &str, flag: &str, value: bool) -> Result<WebApp, String> {
     get_app(slug)
 }
 
-/// Uninstall: launcher, autostart entry, hicolor icons, and the
-/// profile directory (all of the app's local data).
+/// True when a /proc cmdline is the Iron host process for one
+/// specific web app: argv[0] is the iron binary and the argv
+/// carries BOTH `--app-id <app_id>` and `--app-profile <profile>`
+/// as exact arguments (the `--flag=value` form also counts).
+/// Requiring both, exactly, means no unrelated process can match.
+fn cmdline_is_host(args: &[String], app_id: &str, profile: &str) -> bool {
+    let Some(prog) = args.first() else {
+        return false;
+    };
+    let prog_name = std::path::Path::new(prog)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if prog_name != "iron" && prog_name != "iron.bin" {
+        return false;
+    }
+    let has_pair = |flag: &str, value: &str| -> bool {
+        args.windows(2).any(|w| w[0] == flag && w[1] == value)
+            || args.iter().any(|a| a == &format!("{}={}", flag, value))
+    };
+    has_pair("--app-id", app_id) && has_pair("--app-profile", profile)
+}
+
+/// PIDs of running Iron host processes for this app (window open
+/// or tray-resident), by strict /proc cmdline match.
+fn host_pids(app: &WebApp) -> Vec<u32> {
+    let profile = app.profile_dir.to_string_lossy().into_owned();
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(format!("/proc/{}/cmdline", pid)) else {
+            continue;
+        };
+        let args: Vec<String> = raw
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        if cmdline_is_host(&args, &app.app_id, &profile) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// Stop this app's Iron host process if one is running. SIGTERM
+/// first, up to ~3s to exit, then SIGKILL. Ok when nothing was
+/// running or every matched process exited; Err when a matched
+/// process could not be terminated, so the caller can report it
+/// instead of deleting files from under a live app.
+fn stop_host_process(app: &WebApp) -> Result<(), String> {
+    let initial = host_pids(app);
+    if initial.is_empty() {
+        return Ok(());
+    }
+    for &pid in &initial {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut survivors: Vec<u32> = initial.clone();
+    while std::time::Instant::now() < deadline {
+        let current = host_pids(app);
+        survivors.retain(|pid| current.contains(pid));
+        if survivors.is_empty() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mut failures: Vec<String> = Vec::new();
+    for &pid in &survivors {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        if rc != 0 {
+            failures.push(format!("pid {}: {}", pid, std::io::Error::last_os_error()));
+        }
+    }
+    if !failures.is_empty() {
+        return Err(format!(
+            "could not stop the running {} app: {}",
+            app.name,
+            failures.join(", ")
+        ));
+    }
+    // SIGKILL is not instantaneous; settle briefly, then verify.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let current = host_pids(app);
+    let still: Vec<u32> = initial
+        .iter()
+        .copied()
+        .filter(|pid| current.contains(pid))
+        .collect();
+    if still.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not stop the running {} app: pid(s) {:?} still alive",
+            app.name, still
+        ))
+    }
+}
+
+/// Best-effort icon-cache refresh after icons are removed; a
+/// missing gtk-update-icon-cache or a failed run is not an error.
+fn refresh_icon_cache() {
+    let _ = std::process::Command::new("gtk-update-icon-cache")
+        .arg("--force")
+        .arg("--ignore-theme-index")
+        .arg(icons_root())
+        .output();
+}
+
+/// Uninstall: stop the app's host process if it is running
+/// (window open or tray-resident), then remove the launcher,
+/// autostart entry, hicolor icons, and the profile directory
+/// (all of the app's local data), and refresh the icon cache.
+/// A host process that cannot be stopped aborts the uninstall
+/// with an error rather than having its files deleted from
+/// under it or surviving as an orphan tray entry.
 pub fn remove_app(slug: &str) -> Result<(), String> {
     let app = get_app(slug)?;
+    stop_host_process(&app)?;
     let launcher = applications_dir().join(format!("{}.desktop", app.app_id));
     let _ = std::fs::remove_file(&launcher);
     let auto = autostart_dir().join(format!("{}.desktop", app.app_id));
@@ -782,6 +912,7 @@ pub fn remove_app(slug: &str) -> Result<(), String> {
             );
         }
     }
+    refresh_icon_cache();
     std::fs::remove_dir_all(&app.profile_dir)
         .map_err(|e| format!("cannot remove profile: {}", e))?;
     Ok(())
@@ -827,6 +958,52 @@ mod tests {
     fn exec_quote_rules() {
         assert_eq!(exec_quote("https://example.com/"), "https://example.com/");
         assert_eq!(exec_quote("/home/a b/iron"), "\"/home/a b/iron\"");
+    }
+
+    #[test]
+    fn cmdline_host_match_is_strict() {
+        let profile = "/home/u/.local/share/iron-webapps/foo";
+        let app_id = "org.blueak.iron.webapp.foo";
+        let args: Vec<String> = [
+            "/home/linuxbrew/.linuxbrew/bin/iron",
+            "--app-profile",
+            profile,
+            "--app-id",
+            app_id,
+            "https://example.com/",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(cmdline_is_host(&args, app_id, profile));
+        // A different app, or the same app id with another
+        // profile, must not match.
+        assert!(!cmdline_is_host(
+            &args,
+            "org.blueak.iron.webapp.bar",
+            profile
+        ));
+        assert!(!cmdline_is_host(
+            &args,
+            app_id,
+            "/home/u/.local/share/iron-webapps/bar"
+        ));
+        // The iron binary without host flags is not a host.
+        let browser: Vec<String> = ["iron", "https://example.com/"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(!cmdline_is_host(&browser, app_id, profile));
+        // The --flag=value form also counts.
+        let eq: Vec<String> = [
+            "iron.bin",
+            "--app-id=org.blueak.iron.webapp.foo",
+            "--app-profile=/p",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(cmdline_is_host(&eq, app_id, "/p"));
     }
 
     #[test]
