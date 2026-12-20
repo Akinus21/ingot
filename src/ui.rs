@@ -15,7 +15,17 @@ use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver};
 
 pub fn run(prefill: Option<String>) -> ExitCode {
-    let app = adw::Application::new(Some(core::INGOT_APP_ID), gio::ApplicationFlags::empty());
+    // HANDLES_COMMAND_LINE so the URL argument Iron's hook passes
+    // (`ingot <url>`) is not rejected by GApplication's own argv
+    // parsing before activate fires.
+    let app = adw::Application::new(
+        Some(core::INGOT_APP_ID),
+        gio::ApplicationFlags::HANDLES_COMMAND_LINE,
+    );
+    app.connect_command_line(|app, _cmdline| {
+        app.activate();
+        gtk4::glib::ExitCode::SUCCESS
+    });
     let prefill = RefCell::new(prefill);
     app.connect_activate(move |app| {
         let prefill = prefill.borrow_mut().take();
