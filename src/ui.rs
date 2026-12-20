@@ -385,8 +385,8 @@ fn confirm_uninstall(state: &Rc<State>, stack: &gtk4::Stack, slug: &str) {
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("uninstall", "Uninstall");
     dialog.set_response_appearance("uninstall", adw::ResponseAppearance::Destructive);
-    dialog.set_default_response("cancel");
-    dialog.set_close_response("cancel");
+    dialog.set_default_response(Some("cancel"));
+    dialog.set_close_response(Some("cancel"));
     let st = state.clone();
     let stack = stack.clone();
     let slug = slug.to_string();
