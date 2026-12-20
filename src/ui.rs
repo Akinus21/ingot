@@ -124,7 +124,7 @@ fn build_window(app: &adw::Application, prefill: Option<String>) {
     detail_box.append(&actions);
 
     let placeholder = gtk4::Label::new(Some(
-        "No web apps yet.\nPress Ctrl+N or “New Web App” to cast one.",
+        "Select a web app on the left,\nor press Ctrl+N to cast a new one.",
     ));
     placeholder.add_css_class("dim-label");
     placeholder.set_vexpand(true);
@@ -332,6 +332,12 @@ fn refresh_list(state: &Rc<State>, stack: &gtk4::Stack, select_slug: Option<&str
     } else if state.apps.borrow().is_empty() {
         *state.selected.borrow_mut() = None;
         refresh_detail(state, stack);
+    } else if state.selected.borrow().is_none() {
+        // Nothing selected (fresh start): select the first app so
+        // the detail pane is never a dead end.
+        if let Some(first) = state.list_box.row_at_index(0) {
+            state.list_box.select_row(Some(&first));
+        }
     }
 }
 
