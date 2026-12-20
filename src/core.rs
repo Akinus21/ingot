@@ -1,0 +1,935 @@
+//! Ingot's core: discovery, creation, and management of Iron web
+//! apps. No GTK in this module — everything here is exercised by
+//! the CLI paths and by unit tests.
+//!
+//! The on-disk contract (profile layout, app.toml schema, app-id
+//! scheme) is shared with Iron's host mode and documented in
+//! Iron's docs/webapps.md. Summary:
+//!
+//! - app id: `org.blueak.iron.webapp.<slug>` (GTK application id,
+//!   .desktop basename, StartupWMClass, and icon name)
+//! - profile: `~/.local/share/iron-webapps/<slug>/` holding
+//!   app.toml, icon.png|svg, tray-icon.png
+//! - launcher: `~/.local/share/applications/<app-id>.desktop`
+//! - autostart: `~/.config/autostart/<app-id>.desktop`
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const APP_ID_PREFIX: &str = "org.blueak.iron.webapp";
+pub const INGOT_APP_ID: &str = "com.akinus21.ingot";
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+pub fn profiles_root() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("~/.local/share"))
+        .join("iron-webapps")
+}
+
+pub fn applications_dir() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("~/.local/share"))
+        .join("applications")
+}
+
+pub fn icons_root() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("~/.local"))
+        .join("icons")
+        .join("hicolor")
+}
+
+pub fn autostart_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("~/.config"))
+        .join("autostart")
+}
+
+pub fn app_id_for_slug(slug: &str) -> String {
+    format!("{}.{}", APP_ID_PREFIX, slug)
+}
+
+// ---------------------------------------------------------------------------
+// app.toml (mirrors Iron's WebAppConfig schema exactly)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_schema")]
+    pub schema: u32,
+    pub name: String,
+    pub start_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub autostart: bool,
+}
+
+fn default_schema() -> u32 {
+    1
+}
+
+impl AppConfig {
+    pub fn load(profile_dir: &std::path::Path) -> Result<AppConfig, String> {
+        let text = std::fs::read_to_string(profile_dir.join("app.toml"))
+            .map_err(|e| format!("cannot read app.toml: {}", e))?;
+        toml::from_str(&text).map_err(|e| format!("cannot parse app.toml: {}", e))
+    }
+
+    pub fn save(&self, profile_dir: &std::path::Path) -> Result<(), String> {
+        let text = toml::to_string_pretty(self)
+            .map_err(|e| format!("cannot serialize app.toml: {}", e))?;
+        std::fs::write(profile_dir.join("app.toml"), text)
+            .map_err(|e| format!("cannot write app.toml: {}", e))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Installed apps
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct WebApp {
+    pub slug: String,
+    pub app_id: String,
+    pub name: String,
+    pub start_url: String,
+    pub host: String,
+    pub profile_dir: PathBuf,
+    pub icon_file: Option<PathBuf>,
+    pub close_to_tray: bool,
+    pub autostart: bool,
+}
+
+impl WebApp {
+    fn from_profile(slug: &str, profile_dir: PathBuf) -> Option<WebApp> {
+        let cfg = AppConfig::load(&profile_dir).ok()?;
+        let icon_file = ["icon.png", "icon.svg"]
+            .iter()
+            .map(|f| profile_dir.join(f))
+            .find(|p| p.exists());
+        let host = url::Url::parse(&cfg.start_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+        Some(WebApp {
+            slug: slug.to_string(),
+            app_id: app_id_for_slug(slug),
+            name: cfg.name,
+            start_url: cfg.start_url,
+            host,
+            profile_dir,
+            icon_file,
+            close_to_tray: cfg.close_to_tray,
+            autostart: cfg.autostart,
+        })
+    }
+}
+
+/// All installed web apps, sorted by name.
+pub fn list_apps() -> Vec<WebApp> {
+    let root = profiles_root();
+    let mut apps = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let slug = entry.file_name().to_string_lossy().to_string();
+            if let Some(app) = WebApp::from_profile(&slug, path) {
+                apps.push(app);
+            }
+        }
+    }
+    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps
+}
+
+pub fn get_app(slug: &str) -> Result<WebApp, String> {
+    let dir = profiles_root().join(slug);
+    WebApp::from_profile(slug, dir).ok_or_else(|| format!("no web app named '{}'", slug))
+}
+
+/// "Excalidraw — draw & sketch" -> "excalidraw-draw-sketch".
+/// Lowercase alphanumerics and single dashes; never empty
+/// ("app" as the last resort).
+pub fn slugify(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = true; // trims leading dashes too
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "app".to_string()
+    } else {
+        slug
+    }
+}
+
+/// First free slug for a name: base, base-2, base-3, …
+fn unique_slug(name: &str) -> String {
+    let base = slugify(name);
+    let root = profiles_root();
+    if !root.join(&base).exists() {
+        return base;
+    }
+    for n in 2..100 {
+        let candidate = format!("{}-{}", base, n);
+        if !root.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{}-x", base)
+}
+
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum IconKind {
+    Png,
+    Svg,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct IconCandidate {
+    pub url: String,
+    /// (width, height) pairs from the sizes attribute / manifest.
+    pub sizes: Vec<(u32, u32)>,
+    pub scalable: bool,
+    pub kind: IconKind,
+    /// purpose contains "maskable" but not "any".
+    pub maskable_only: bool,
+}
+
+impl IconCandidate {
+    /// Largest min-dimension across declared sizes; scalable
+    /// icons count as very large, undeclared as 0.
+    fn effective_size(&self) -> u32 {
+        if self.scalable {
+            return 1024;
+        }
+        self.sizes
+            .iter()
+            .map(|(w, h)| (*w).min(*h))
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// Pick the best icon: a scalable SVG with purpose "any" wins;
+/// otherwise prefer purpose-any PNGs, taking the smallest size
+/// that is at least 192px, else the largest available.
+pub fn pick_icon(candidates: &[IconCandidate]) -> Option<&IconCandidate> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let svg = candidates
+        .iter()
+        .filter(|c| c.kind == IconKind::Svg)
+        .min_by_key(|c| c.maskable_only);
+    if let Some(svg) = svg {
+        return Some(svg);
+    }
+    let mut ranked: Vec<&IconCandidate> = candidates.iter().collect();
+    ranked.sort_by(|a, b| {
+        a.maskable_only
+            .cmp(&b.maskable_only)
+            .then_with(|| (b.kind == IconKind::Png).cmp(&(a.kind == IconKind::Png)))
+            .then_with(|| {
+                let (sa, sb) = (a.effective_size(), b.effective_size());
+                let a_ok = sa >= 192;
+                let b_ok = sb >= 192;
+                match (a_ok, b_ok) {
+                    (true, true) => sa.cmp(&sb), // smallest adequate
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (false, false) => sb.cmp(&sa), // largest available
+                }
+            })
+    });
+    ranked.into_iter().next()
+}
+
+#[derive(Debug, Clone)]
+pub struct Discovered {
+    /// The page URL after redirects — what the user typed, landed.
+    pub final_url: String,
+    pub suggested_name: String,
+    pub start_url: String,
+    pub theme_color: Option<String>,
+    /// Downloaded bytes of the chosen icon, if any was usable.
+    pub icon: Option<(Vec<u8>, IconKind)>,
+}
+
+fn http_agent_no_redirect() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+/// GET with manual redirect following (so the final URL is
+/// known); returns (final_url, body capped at `cap` bytes).
+fn fetch_follow(agent: &ureq::Agent, start: &str, cap: usize) -> Result<(String, Vec<u8>), String> {
+    use std::io::Read;
+    let mut current = start.to_string();
+    for _ in 0..=8 {
+        let mut resp = agent
+            .get(&current)
+            .call()
+            .map_err(|e| format!("fetch {} failed: {}", current, e))?;
+        let status = resp.status().as_u16();
+        if (300..400).contains(&status) {
+            if let Some(loc) = resp.headers().get("location") {
+                let loc = loc.to_str().unwrap_or("");
+                let next = url::Url::parse(&current)
+                    .and_then(|u| u.join(loc))
+                    .map_err(|e| format!("bad redirect from {}: {}", current, e))?;
+                current = next.to_string();
+                continue;
+            }
+        }
+        let mut buf = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(cap as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read {} failed: {}", current, e))?;
+        return Ok((current, buf));
+    }
+    Err(format!("too many redirects from {}", start))
+}
+
+/// Add https:// when the input has no scheme.
+pub fn normalize_input_url(input: &str) -> Result<String, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("empty URL".to_string());
+    }
+    let with_scheme = if input.contains("://") {
+        input.to_string()
+    } else {
+        format!("https://{}", input)
+    };
+    let parsed = url::Url::parse(&with_scheme).map_err(|e| format!("bad URL: {}", e))?;
+    if parsed.host_str().is_none() {
+        return Err(format!("URL has no host: {}", input));
+    }
+    Ok(parsed.to_string())
+}
+
+fn parse_sizes(s: &str) -> (Vec<(u32, u32)>, bool) {
+    let mut sizes = Vec::new();
+    let mut scalable = false;
+    for part in s.split_whitespace() {
+        if part.eq_ignore_ascii_case("any") {
+            scalable = true;
+            continue;
+        }
+        if let Some((w, h)) = part.split_once('x') {
+            if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) {
+                sizes.push((w, h));
+            }
+        }
+    }
+    (sizes, scalable)
+}
+
+fn kind_from(url: &str, type_hint: Option<&str>) -> IconKind {
+    let t = type_hint.unwrap_or("");
+    if t.contains("svg") || url.split('?').next().unwrap_or("").ends_with(".svg") {
+        IconKind::Svg
+    } else if t.contains("png") || url.split('?').next().unwrap_or("").ends_with(".png") {
+        IconKind::Png
+    } else {
+        IconKind::Other
+    }
+}
+
+/// Discover the web app at `input`: fetch the page, follow its
+/// manifest when it declares one, fall back to the page title
+/// and HTML icon links, and download the best icon.
+pub fn discover(input: &str) -> Result<Discovered, String> {
+    let start = normalize_input_url(input)?;
+    let agent = http_agent_no_redirect();
+    let (final_url, html_bytes) = fetch_follow(&agent, &start, 3_000_000)?;
+    let html = String::from_utf8_lossy(&html_bytes);
+    let doc = scraper::Html::parse_document(&html);
+    let base = url::Url::parse(&final_url).map_err(|e| e.to_string())?;
+
+    let link_sel = scraper::Selector::parse("link").unwrap();
+    let mut manifest_href: Option<String> = None;
+    let mut html_icons: Vec<IconCandidate> = Vec::new();
+    for el in doc.select(&link_sel) {
+        let v = el.value();
+        let rel = v.attr("rel").unwrap_or("").to_lowercase();
+        let tokens: Vec<&str> = rel.split_whitespace().collect();
+        let href = v.attr("href").unwrap_or("");
+        if href.is_empty() {
+            continue;
+        }
+        if tokens.contains(&"manifest") {
+            manifest_href = Some(href.to_string());
+        } else if tokens.contains(&"apple-touch-icon")
+            || tokens.contains(&"apple-touch-icon-precomposed")
+            || tokens.contains(&"icon")
+        {
+            let resolved = base.join(href).map(|u| u.to_string()).unwrap_or_default();
+            if resolved.is_empty() {
+                continue;
+            }
+            let (sizes, scalable) = v
+                .attr("sizes")
+                .map(parse_sizes)
+                .unwrap_or_else(|| (Vec::new(), false));
+            html_icons.push(IconCandidate {
+                kind: kind_from(&resolved, v.attr("type")),
+                url: resolved,
+                sizes,
+                scalable,
+                maskable_only: false,
+            });
+        }
+    }
+
+    let title_sel = scraper::Selector::parse("title").unwrap();
+    let page_title = doc
+        .select(&title_sel)
+        .next()
+        .map(|t| t.text().collect::<String>().trim().to_string())
+        .filter(|t| !t.is_empty());
+
+    let mut name: Option<String> = None;
+    let mut start_url: Option<String> = None;
+    let mut theme_color: Option<String> = None;
+    let mut manifest_icons: Vec<IconCandidate> = Vec::new();
+
+    if let Some(href) = manifest_href {
+        if let Ok(manifest_url) = base.join(&href) {
+            if let Ok((_, bytes)) = fetch_follow(&agent, manifest_url.as_str(), 512_000) {
+                if let Ok(m) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    name = m
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            m.get("short_name")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                        });
+                    if let Some(su) = m.get("start_url").and_then(|v| v.as_str()) {
+                        if let Ok(u) = manifest_url.join(su) {
+                            start_url = Some(u.to_string());
+                        }
+                    }
+                    theme_color = m
+                        .get("theme_color")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    if let Some(icons) = m.get("icons").and_then(|v| v.as_array()) {
+                        for icon in icons {
+                            let src = icon.get("src").and_then(|v| v.as_str()).unwrap_or("");
+                            if src.is_empty() {
+                                continue;
+                            }
+                            let resolved = manifest_url
+                                .join(src)
+                                .map(|u| u.to_string())
+                                .unwrap_or_default();
+                            if resolved.is_empty() {
+                                continue;
+                            }
+                            let (sizes, scalable) = icon
+                                .get("sizes")
+                                .and_then(|v| v.as_str())
+                                .map(parse_sizes)
+                                .unwrap_or_else(|| (Vec::new(), false));
+                            let purpose = icon
+                                .get("purpose")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_lowercase();
+                            manifest_icons.push(IconCandidate {
+                                kind: kind_from(
+                                    &resolved,
+                                    icon.get("type").and_then(|v| v.as_str()),
+                                ),
+                                url: resolved,
+                                sizes,
+                                scalable,
+                                maskable_only: purpose.contains("maskable")
+                                    && !purpose.contains("any"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Favicon of last resort.
+    if manifest_icons.is_empty() && html_icons.is_empty() {
+        if let Ok(u) = base.join("/favicon.ico") {
+            html_icons.push(IconCandidate {
+                url: u.to_string(),
+                sizes: Vec::new(),
+                scalable: false,
+                kind: IconKind::Other,
+                maskable_only: false,
+            });
+        }
+    }
+
+    let candidates = if manifest_icons.is_empty() {
+        html_icons
+    } else {
+        manifest_icons
+    };
+    let icon = pick_icon(&candidates).and_then(|chosen| {
+        fetch_follow(&agent, &chosen.url, 8_000_000)
+            .ok()
+            .map(|(_, bytes)| (bytes, chosen.kind.clone()))
+    });
+
+    let host = base.host_str().unwrap_or("").to_string();
+    Ok(Discovered {
+        start_url: start_url.unwrap_or_else(|| final_url.clone()),
+        suggested_name: name.or(page_title).unwrap_or_else(|| host.clone()),
+        final_url,
+        theme_color,
+        icon,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Create / remove / settings
+// ---------------------------------------------------------------------------
+
+pub struct CreateSpec {
+    pub name: String,
+    pub start_url: String,
+    pub icon: Option<(Vec<u8>, IconKind)>,
+    pub close_to_tray: bool,
+    pub autostart: bool,
+}
+
+/// Cast a new web app: profile dir + app.toml + icons + launcher.
+/// Returns the installed app.
+pub fn create_app(spec: CreateSpec) -> Result<WebApp, String> {
+    let slug = unique_slug(&spec.name);
+    let app_id = app_id_for_slug(&slug);
+    let profile = profiles_root().join(&slug);
+    std::fs::create_dir_all(&profile).map_err(|e| format!("cannot create profile: {}", e))?;
+
+    // Icon into the profile.
+    let (icon_field, raster) = match &spec.icon {
+        Some((bytes, IconKind::Svg)) => {
+            std::fs::write(profile.join("icon.svg"), bytes)
+                .map_err(|e| format!("cannot write icon.svg: {}", e))?;
+            (Some("icon.svg".to_string()), None)
+        }
+        Some((bytes, _)) => {
+            let img = decode_icon(bytes)?;
+            write_png(&img, &profile.join("icon.png"))?;
+            (Some("icon.png".to_string()), Some(img))
+        }
+        None => {
+            let img = placeholder_icon(&spec.name);
+            write_png(&img, &profile.join("icon.png"))?;
+            (Some("icon.png".to_string()), Some(img))
+        }
+    };
+
+    if let Some(img) = &raster {
+        // Tray copy at ~128px and the hicolor set.
+        let tray = resize_to(img, 128);
+        write_png(&tray, &profile.join("tray-icon.png"))?;
+        install_hicolor_png(img, &app_id)?;
+    } else {
+        install_hicolor_svg(&profile.join("icon.svg"), &app_id)?;
+    }
+
+    let cfg = AppConfig {
+        schema: 1,
+        name: spec.name.clone(),
+        start_url: spec.start_url.clone(),
+        icon: icon_field,
+        close_to_tray: spec.close_to_tray,
+        autostart: spec.autostart,
+    };
+    cfg.save(&profile)?;
+
+    write_launcher(&slug, &cfg, false)?;
+    if spec.autostart {
+        write_launcher(&slug, &cfg, true)?;
+    }
+    validate_desktop(&applications_dir().join(format!("{}.desktop", app_id)));
+
+    get_app(&slug)
+}
+
+fn decode_icon(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    image::load_from_memory(bytes).map_err(|e| format!("cannot decode icon: {}", e))
+}
+
+fn write_png(img: &image::DynamicImage, path: &std::path::Path) -> Result<(), String> {
+    img.save_with_format(path, image::ImageFormat::Png)
+        .map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
+fn resize_to(img: &image::DynamicImage, max: u32) -> image::DynamicImage {
+    if img.width() <= max && img.height() <= max {
+        return img.clone();
+    }
+    img.resize(max, max, image::imageops::FilterType::Lanczos3)
+}
+
+fn install_hicolor_png(img: &image::DynamicImage, app_id: &str) -> Result<(), String> {
+    let native = img.width().min(img.height());
+    let mut sizes: Vec<u32> = [512, 256, 192, 128, 96, 64, 48]
+        .into_iter()
+        .filter(|s| *s <= native)
+        .collect();
+    if sizes.is_empty() {
+        sizes.push(native);
+    } else if !sizes.contains(&native) && native >= 32 {
+        sizes.push(native);
+    }
+    for size in sizes {
+        let dir = icons_root().join(format!("{}x{}", size, size)).join("apps");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+        let resized = resize_to(img, size);
+        write_png(&resized, &dir.join(format!("{}.png", app_id)))?;
+    }
+    Ok(())
+}
+
+fn install_hicolor_svg(svg_path: &std::path::Path, app_id: &str) -> Result<(), String> {
+    let dir = icons_root().join("scalable").join("apps");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    std::fs::copy(svg_path, dir.join(format!("{}.svg", app_id)))
+        .map_err(|e| format!("cannot install icon: {}", e))?;
+    Ok(())
+}
+
+/// A generated stand-in icon: deep Purple Haze background with a
+/// lime ingot trapezoid. Used when a site offers no usable icon.
+pub fn placeholder_icon(_name: &str) -> image::DynamicImage {
+    let size = 512u32;
+    let mut img = image::RgbaImage::new(size, size);
+    let bg = image::Rgba([0x0C, 0x07, 0x0D, 0xFF]);
+    let bar = image::Rgba([0xA8, 0xE0, 0x00, 0xFF]);
+    let edge = image::Rgba([0x6B, 0x3F, 0xA0, 0xFF]);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        *px = bg;
+        // Ingot trapezoid: wide top, narrower bottom, mid band.
+        let (cx, cy) = (x as f32 / size as f32, y as f32 / size as f32);
+        let in_y = (0.36..=0.64).contains(&cy);
+        let half = 0.30 - 0.10 * ((cy - 0.36) / 0.28).clamp(0.0, 1.0);
+        if in_y && (cx - 0.5).abs() <= half {
+            *px = bar;
+        } else if (0.30..=0.70).contains(&cy) && (cx - 0.5).abs() <= half + 0.012 {
+            *px = edge;
+        }
+    }
+    image::DynamicImage::ImageRgba8(img)
+}
+
+/// Quote one Exec argument when it needs it (desktop-entry rules:
+/// double quotes, backslash-escaped ", `, $, \).
+fn exec_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '/' | '.' | '-' | '_' | ':' | '@' | '%' | '+' | '=' | ',')
+        })
+    {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    for c in arg.chars() {
+        if matches!(c, '"' | '`' | '$' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+/// Render the .desktop text for an app. `autostart` variants
+/// launch the host hidden (tray mode) from ~/.config/autostart.
+pub fn desktop_entry(slug: &str, cfg: &AppConfig, autostart: bool) -> String {
+    let app_id = app_id_for_slug(slug);
+    let profile = profiles_root().join(slug);
+    let mut exec = format!(
+        "iron --app-profile {} --app-id {}",
+        exec_quote(&profile.to_string_lossy()),
+        app_id
+    );
+    if autostart {
+        exec.push_str(" --app-hidden");
+    }
+    exec.push(' ');
+    exec.push_str(&exec_quote(&cfg.start_url));
+    let host = url::Url::parse(&cfg.start_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name={name}\n\
+         Comment=Web app: {host}\n\
+         Exec={exec}\n\
+         Icon={app_id}\n\
+         Terminal=false\n\
+         Categories=Network;WebBrowser;\n\
+         StartupWMClass={app_id}\n\
+         X-Ingot-WebApp=true\n",
+        name = cfg.name,
+        host = host,
+        exec = exec,
+        app_id = app_id
+    )
+}
+
+fn write_launcher(slug: &str, cfg: &AppConfig, autostart: bool) -> Result<(), String> {
+    let app_id = app_id_for_slug(slug);
+    let dir = if autostart {
+        autostart_dir()
+    } else {
+        applications_dir()
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    let path = dir.join(format!("{}.desktop", app_id));
+    std::fs::write(&path, desktop_entry(slug, cfg, autostart))
+        .map_err(|e| format!("cannot write {}: {}", path.display(), e))
+}
+
+fn validate_desktop(path: &std::path::Path) {
+    let _ = std::process::Command::new("desktop-file-validate")
+        .arg(path)
+        .output();
+}
+
+/// Update one setting in app.toml (and the autostart entry, for
+/// the autostart flag). Returns the updated app.
+pub fn set_flag(slug: &str, flag: &str, value: bool) -> Result<WebApp, String> {
+    let profile = profiles_root().join(slug);
+    let mut cfg = AppConfig::load(&profile)?;
+    match flag {
+        "close_to_tray" => cfg.close_to_tray = value,
+        "autostart" => cfg.autostart = value,
+        other => return Err(format!("unknown setting '{}'", other)),
+    }
+    cfg.save(&profile)?;
+    if flag == "autostart" {
+        let auto_path = autostart_dir().join(format!("{}.desktop", app_id_for_slug(slug)));
+        if value {
+            write_launcher(slug, &cfg, true)?;
+        } else if auto_path.exists() {
+            std::fs::remove_file(&auto_path)
+                .map_err(|e| format!("cannot remove autostart entry: {}", e))?;
+        }
+    }
+    get_app(slug)
+}
+
+/// Uninstall: launcher, autostart entry, hicolor icons, and the
+/// profile directory (all of the app's local data).
+pub fn remove_app(slug: &str) -> Result<(), String> {
+    let app = get_app(slug)?;
+    let launcher = applications_dir().join(format!("{}.desktop", app.app_id));
+    let _ = std::fs::remove_file(&launcher);
+    let auto = autostart_dir().join(format!("{}.desktop", app.app_id));
+    let _ = std::fs::remove_file(&auto);
+    // Hicolor icons at every size this app may have installed.
+    if let Ok(sizes) = std::fs::read_dir(icons_root()) {
+        for size_dir in sizes.flatten() {
+            let _ = std::fs::remove_file(
+                size_dir
+                    .path()
+                    .join("apps")
+                    .join(format!("{}.png", app.app_id)),
+            );
+            let _ = std::fs::remove_file(
+                size_dir
+                    .path()
+                    .join("apps")
+                    .join(format!("{}.svg", app.app_id)),
+            );
+        }
+    }
+    std::fs::remove_dir_all(&app.profile_dir)
+        .map_err(|e| format!("cannot remove profile: {}", e))?;
+    Ok(())
+}
+
+/// Launch an installed app through its .desktop identity.
+pub fn launch_app(slug: &str) -> Result<(), String> {
+    let app = get_app(slug)?;
+    std::process::Command::new("gtk-launch")
+        .arg(&app.app_id)
+        .spawn()
+        .map_err(|e| format!("gtk-launch failed: {}", e))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugify_cases() {
+        assert_eq!(slugify("Excalidraw"), "excalidraw");
+        assert_eq!(slugify("Google  Calendar!"), "google-calendar");
+        assert_eq!(slugify("  --Weird__Name-- "), "weird-name");
+        assert_eq!(slugify("!!!"), "app");
+        assert_eq!(slugify("Nx"), "nx");
+    }
+
+    #[test]
+    fn normalize_adds_https() {
+        assert_eq!(
+            normalize_input_url("example.com").unwrap(),
+            "https://example.com/"
+        );
+        assert_eq!(
+            normalize_input_url("https://example.com/x").unwrap(),
+            "https://example.com/x"
+        );
+        assert!(normalize_input_url("").is_err());
+    }
+
+    #[test]
+    fn exec_quote_rules() {
+        assert_eq!(exec_quote("https://example.com/"), "https://example.com/");
+        assert_eq!(exec_quote("/home/a b/iron"), "\"/home/a b/iron\"");
+    }
+
+    #[test]
+    fn pick_icon_prefers_adequate_png() {
+        let cands = vec![
+            IconCandidate {
+                url: "a".into(),
+                sizes: vec![(512, 512)],
+                scalable: false,
+                kind: IconKind::Png,
+                maskable_only: true,
+            },
+            IconCandidate {
+                url: "b".into(),
+                sizes: vec![(192, 192)],
+                scalable: false,
+                kind: IconKind::Png,
+                maskable_only: false,
+            },
+            IconCandidate {
+                url: "c".into(),
+                sizes: vec![(512, 512)],
+                scalable: false,
+                kind: IconKind::Png,
+                maskable_only: false,
+            },
+        ];
+        // purpose-any beats maskable; among purpose-any, the
+        // smallest adequate (192) beats 512.
+        assert_eq!(pick_icon(&cands).unwrap().url, "b");
+    }
+
+    #[test]
+    fn pick_icon_svg_wins_and_fallback_largest() {
+        let cands = vec![
+            IconCandidate {
+                url: "a".into(),
+                sizes: vec![(512, 512)],
+                scalable: false,
+                kind: IconKind::Png,
+                maskable_only: false,
+            },
+            IconCandidate {
+                url: "s".into(),
+                sizes: vec![],
+                scalable: true,
+                kind: IconKind::Svg,
+                maskable_only: false,
+            },
+        ];
+        assert_eq!(pick_icon(&cands).unwrap().url, "s");
+        let small = vec![
+            IconCandidate {
+                url: "a".into(),
+                sizes: vec![(48, 48)],
+                scalable: false,
+                kind: IconKind::Png,
+                maskable_only: false,
+            },
+            IconCandidate {
+                url: "b".into(),
+                sizes: vec![(144, 144)],
+                scalable: false,
+                kind: IconKind::Png,
+                maskable_only: false,
+            },
+        ];
+        assert_eq!(pick_icon(&small).unwrap().url, "b");
+        assert!(pick_icon(&[]).is_none());
+    }
+
+    #[test]
+    fn desktop_entry_identity_is_consistent() {
+        let cfg = AppConfig {
+            schema: 1,
+            name: "Excalidraw".into(),
+            start_url: "https://excalidraw.com/".into(),
+            icon: Some("icon.png".into()),
+            close_to_tray: false,
+            autostart: false,
+        };
+        let text = desktop_entry("excalidraw", &cfg, false);
+        assert!(text.contains("Exec=iron --app-profile "));
+        assert!(text.contains("--app-id org.blueak.iron.webapp.excalidraw"));
+        assert!(text.contains("Icon=org.blueak.iron.webapp.excalidraw"));
+        assert!(text.contains("StartupWMClass=org.blueak.iron.webapp.excalidraw"));
+        let auto = desktop_entry("excalidraw", &cfg, true);
+        assert!(auto.contains("--app-hidden"));
+    }
+
+    #[test]
+    fn config_roundtrip() {
+        let cfg = AppConfig {
+            schema: 1,
+            name: "Test".into(),
+            start_url: "https://example.com/".into(),
+            icon: Some("icon.png".into()),
+            close_to_tray: true,
+            autostart: false,
+        };
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.name, "Test");
+        assert!(back.close_to_tray);
+    }
+}

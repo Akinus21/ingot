@@ -1,0 +1,571 @@
+//! Ingot's GTK window: a list of installed web apps on the left,
+//! the selected app's details and actions on the right, and a
+//! create dialog (URL -> fetch -> name -> cast). Fully keyboard
+//! operable: arrows move in the list, Enter launches, Ctrl+N
+//! starts a new app, Delete asks to uninstall.
+
+use crate::core::{self, Discovered, WebApp};
+use gtk4::prelude::*;
+use gtk4::{gio, glib};
+use std::cell::{Cell, RefCell};
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::mpsc::{channel, Receiver};
+
+pub fn run(prefill: Option<String>) -> ExitCode {
+    let app = adw::Application::new(Some(core::INGOT_APP_ID), gio::ApplicationFlags::empty());
+    let prefill = RefCell::new(prefill);
+    app.connect_activate(move |app| {
+        let prefill = prefill.borrow_mut().take();
+        build_window(app, prefill);
+    });
+    let code = app.run();
+    if code == glib::ExitCode::SUCCESS {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+struct State {
+    apps: RefCell<Vec<WebApp>>,
+    selected: RefCell<Option<String>>,
+    syncing: Cell<bool>,
+    list_box: gtk4::ListBox,
+    detail_name: gtk4::Label,
+    detail_url: gtk4::Label,
+    detail_icon: gtk4::Image,
+    tray_switch: gtk4::Switch,
+    autostart_switch: gtk4::Switch,
+    toasts: adw::ToastOverlay,
+    window: adw::ApplicationWindow,
+    _theme: crate::theme::ThemeWatcher,
+}
+
+fn build_window(app: &adw::Application, prefill: Option<String>) {
+    let theme = crate::theme::watch();
+
+    let window = adw::ApplicationWindow::new(app);
+    window.set_title(Some("Ingot"));
+    window.set_default_size(900, 560);
+
+    let header = adw::HeaderBar::new();
+    let new_btn = gtk4::Button::with_label("New Web App");
+    new_btn.set_icon_name("list-add-symbolic");
+    new_btn.add_css_class("suggested-action");
+    header.pack_end(&new_btn);
+    let title = adw::WindowTitle::new("Ingot", "Web apps for Iron");
+    header.set_title_widget(Some(&title));
+
+    let list_box = gtk4::ListBox::new();
+    list_box.set_selection_mode(gtk4::SelectionMode::Single);
+    list_box.add_css_class("navigation-sidebar");
+    let scrolled = gtk4::ScrolledWindow::new();
+    scrolled.set_child(Some(&list_box));
+    scrolled.set_size_request(300, -1);
+    scrolled.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+
+    // Detail pane.
+    let detail_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    detail_box.set_margin_start(24);
+    detail_box.set_margin_end(24);
+    detail_box.set_margin_top(24);
+    detail_box.set_margin_bottom(24);
+
+    let detail_icon = gtk4::Image::new();
+    detail_icon.set_pixel_size(96);
+    detail_icon.set_halign(gtk4::Align::Start);
+    let detail_name = gtk4::Label::new(None);
+    detail_name.add_css_class("title-1");
+    detail_name.set_halign(gtk4::Align::Start);
+    detail_name.set_selectable(true);
+    let detail_url = gtk4::Label::new(None);
+    detail_url.add_css_class("dim-label");
+    detail_url.set_halign(gtk4::Align::Start);
+    detail_url.set_selectable(true);
+    detail_url.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    detail_box.append(&detail_icon);
+    detail_box.append(&detail_name);
+    detail_box.append(&detail_url);
+
+    let tray_row = switch_row(
+        "Close to tray",
+        "Closing the window keeps the app running in the tray",
+    );
+    let tray_switch = tray_row.1;
+    detail_box.append(&tray_row.0);
+    let autostart_row = switch_row(
+        "Start at login",
+        "Launch hidden in the tray when you log in",
+    );
+    let autostart_switch = autostart_row.1;
+    detail_box.append(&autostart_row.0);
+
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    actions.set_margin_top(12);
+    let launch_btn = gtk4::Button::with_label("Launch");
+    launch_btn.add_css_class("suggested-action");
+    let uninstall_btn = gtk4::Button::with_label("Uninstall");
+    uninstall_btn.add_css_class("destructive-action");
+    actions.append(&launch_btn);
+    actions.append(&uninstall_btn);
+    detail_box.append(&actions);
+
+    let placeholder = gtk4::Label::new(Some(
+        "No web apps yet.\nPress Ctrl+N or “New Web App” to cast one.",
+    ));
+    placeholder.add_css_class("dim-label");
+    placeholder.set_vexpand(true);
+    placeholder.set_valign(gtk4::Align::Center);
+    placeholder.set_halign(gtk4::Align::Center);
+
+    let detail_stack = gtk4::Stack::new();
+    detail_stack.add_named(&placeholder, Some("placeholder"));
+    let detail_scroll = gtk4::ScrolledWindow::new();
+    detail_scroll.set_child(Some(&detail_box));
+    detail_stack.add_named(&detail_scroll, Some("detail"));
+    detail_stack.set_hexpand(true);
+
+    let panes = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    panes.append(&scrolled);
+    panes.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+    panes.append(&detail_stack);
+
+    let toasts = adw::ToastOverlay::new();
+    toasts.set_child(Some(&panes));
+
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    vbox.append(&header);
+    vbox.append(&toasts);
+    window.set_content(Some(&vbox));
+
+    let state = Rc::new(State {
+        apps: RefCell::new(Vec::new()),
+        selected: RefCell::new(None),
+        syncing: Cell::new(false),
+        list_box: list_box.clone(),
+        detail_name,
+        detail_url,
+        detail_icon,
+        tray_switch,
+        autostart_switch,
+        toasts,
+        window: window.clone(),
+        _theme: theme,
+    });
+    // Keep the stack reachable for refresh_detail.
+    let stack = detail_stack.clone();
+
+    // --- signals -------------------------------------------------
+    {
+        let st = state.clone();
+        let stack = stack.clone();
+        list_box.connect_row_selected(move |_, row| {
+            let slug = row.map(|r| r.widget_name().to_string());
+            *st.selected.borrow_mut() = slug.filter(|s| !s.is_empty());
+            refresh_detail(&st, &stack);
+        });
+    }
+    {
+        let st = state.clone();
+        list_box.connect_row_activated(move |_, row| {
+            let slug = row.widget_name().to_string();
+            if !slug.is_empty() {
+                launch(&st, &slug);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        state.tray_switch.connect_active_notify(move |sw| {
+            if st.syncing.get() {
+                return;
+            }
+            if let Some(slug) = st.selected.borrow().clone() {
+                apply_flag(&st, &slug, "close_to_tray", sw.is_active());
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        state.autostart_switch.connect_active_notify(move |sw| {
+            if st.syncing.get() {
+                return;
+            }
+            if let Some(slug) = st.selected.borrow().clone() {
+                apply_flag(&st, &slug, "autostart", sw.is_active());
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        launch_btn.connect_clicked(move |_| {
+            if let Some(slug) = st.selected.borrow().clone() {
+                launch(&st, &slug);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let stack = stack.clone();
+        uninstall_btn.connect_clicked(move |_| {
+            if let Some(slug) = st.selected.borrow().clone() {
+                confirm_uninstall(&st, &stack, &slug);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let stack = stack.clone();
+        new_btn.connect_clicked(move |_| {
+            show_create_dialog(&st, &stack, None);
+        });
+    }
+    // Keyboard: Ctrl+N new, Delete uninstall.
+    {
+        let st = state.clone();
+        let stack = stack.clone();
+        let keys = gtk4::EventControllerKey::new();
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            let ctrl = mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK);
+            if ctrl && key == gtk4::gdk::Key::n {
+                show_create_dialog(&st, &stack, None);
+                return glib::Propagation::Stop;
+            }
+            if key == gtk4::gdk::Key::Delete {
+                if let Some(slug) = st.selected.borrow().clone() {
+                    confirm_uninstall(&st, &stack, &slug);
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(keys);
+    }
+
+    refresh_list(&state, &stack, None);
+    window.present();
+    state.list_box.grab_focus();
+
+    if let Some(url) = prefill {
+        show_create_dialog(&state, &stack, Some(url));
+    }
+}
+
+fn switch_row(title: &str, subtitle: &str) -> (gtk4::Box, gtk4::Switch) {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    let texts = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    let t = gtk4::Label::new(Some(title));
+    t.set_halign(gtk4::Align::Start);
+    let s = gtk4::Label::new(Some(subtitle));
+    s.add_css_class("dim-label");
+    s.add_css_class("caption");
+    s.set_halign(gtk4::Align::Start);
+    texts.append(&t);
+    texts.append(&s);
+    texts.set_hexpand(true);
+    let sw = gtk4::Switch::new();
+    sw.set_valign(gtk4::Align::Center);
+    row.append(&texts);
+    row.append(&sw);
+    (row, sw)
+}
+
+fn toast(state: &State, msg: &str) {
+    state.toasts.add_toast(adw::Toast::new(msg));
+}
+
+fn refresh_list(state: &Rc<State>, stack: &gtk4::Stack, select_slug: Option<&str>) {
+    while let Some(child) = state.list_box.first_child() {
+        state.list_box.remove(&child);
+    }
+    let apps = core::list_apps();
+    let target = select_slug
+        .map(str::to_string)
+        .or_else(|| state.selected.borrow().clone());
+    let mut select_row: Option<gtk4::ListBoxRow> = None;
+    for app in &apps {
+        let row = gtk4::ListBoxRow::new();
+        row.set_widget_name(&app.slug);
+        let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        hbox.set_margin_start(10);
+        hbox.set_margin_end(10);
+        hbox.set_margin_top(8);
+        hbox.set_margin_bottom(8);
+        let icon = match &app.icon_file {
+            Some(path) => gtk4::Image::from_file(path),
+            None => gtk4::Image::from_icon_name(&app.app_id),
+        };
+        icon.set_pixel_size(32);
+        let texts = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let name = gtk4::Label::new(Some(&app.name));
+        name.set_halign(gtk4::Align::Start);
+        let host = gtk4::Label::new(Some(&app.host));
+        host.add_css_class("dim-label");
+        host.add_css_class("caption");
+        host.set_halign(gtk4::Align::Start);
+        texts.append(&name);
+        texts.append(&host);
+        hbox.append(&icon);
+        hbox.append(&texts);
+        row.set_child(Some(&hbox));
+        state.list_box.append(&row);
+        if target.as_deref() == Some(app.slug.as_str()) {
+            select_row = Some(row);
+        }
+    }
+    *state.apps.borrow_mut() = apps;
+    if let Some(row) = select_row {
+        state.list_box.select_row(Some(&row));
+    } else if state.apps.borrow().is_empty() {
+        *state.selected.borrow_mut() = None;
+        refresh_detail(state, stack);
+    }
+}
+
+fn refresh_detail(state: &Rc<State>, stack: &gtk4::Stack) {
+    let apps = state.apps.borrow();
+    let selected = state.selected.borrow().clone();
+    let app = selected.and_then(|slug| apps.iter().find(|a| a.slug == slug).cloned());
+    match app {
+        None => {
+            stack.set_visible_child_name("placeholder");
+        }
+        Some(app) => {
+            stack.set_visible_child_name("detail");
+            state.detail_name.set_text(&app.name);
+            state.detail_url.set_text(&app.start_url);
+            match &app.icon_file {
+                Some(path) => state.detail_icon.set_from_file(Some(path)),
+                None => state.detail_icon.set_icon_name(Some(&app.app_id)),
+            }
+            state.syncing.set(true);
+            state.tray_switch.set_active(app.close_to_tray);
+            state.autostart_switch.set_active(app.autostart);
+            state.syncing.set(false);
+        }
+    }
+}
+
+fn apply_flag(state: &Rc<State>, slug: &str, flag: &str, value: bool) {
+    match core::set_flag(slug, flag, value) {
+        Ok(_) => {
+            if let Some(app) = state.apps.borrow_mut().iter_mut().find(|a| a.slug == slug) {
+                match flag {
+                    "close_to_tray" => app.close_to_tray = value,
+                    "autostart" => app.autostart = value,
+                    _ => {}
+                }
+            }
+        }
+        Err(e) => toast(state, &format!("Could not save: {}", e)),
+    }
+}
+
+fn launch(state: &Rc<State>, slug: &str) {
+    if let Err(e) = core::launch_app(slug) {
+        toast(state, &format!("Launch failed: {}", e));
+    }
+}
+
+fn confirm_uninstall(state: &Rc<State>, stack: &gtk4::Stack, slug: &str) {
+    let name = state
+        .apps
+        .borrow()
+        .iter()
+        .find(|a| a.slug == slug)
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| slug.to_string());
+    let dialog = adw::AlertDialog::new(
+        Some(&format!("Uninstall {}?", name)),
+        Some("This removes the launcher and deletes all of the app's local data (logins, storage, settings)."),
+    );
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("uninstall", "Uninstall");
+    dialog.set_response_appearance("uninstall", adw::ResponseAppearance::Destructive);
+    dialog.set_default_response("cancel");
+    dialog.set_close_response("cancel");
+    let st = state.clone();
+    let stack = stack.clone();
+    let slug = slug.to_string();
+    dialog.connect_response(None, move |_, response| {
+        if response == "uninstall" {
+            match core::remove_app(&slug) {
+                Ok(()) => {
+                    *st.selected.borrow_mut() = None;
+                    refresh_list(&st, &stack, None);
+                    toast(&st, &format!("{} uninstalled", name));
+                }
+                Err(e) => toast(&st, &format!("Uninstall failed: {}", e)),
+            }
+        }
+    });
+    dialog.present(Some(&state.window));
+}
+
+// ---------------------------------------------------------------------------
+// Create dialog
+// ---------------------------------------------------------------------------
+
+fn show_create_dialog(state: &Rc<State>, stack: &gtk4::Stack, prefill: Option<String>) {
+    let dialog = gtk4::Window::new();
+    dialog.set_transient_for(Some(&state.window));
+    dialog.set_modal(true);
+    dialog.set_title(Some("New Web App"));
+    dialog.set_default_size(480, -1);
+
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    vbox.set_margin_start(20);
+    vbox.set_margin_end(20);
+    vbox.set_margin_top(20);
+    vbox.set_margin_bottom(20);
+
+    let url_label = gtk4::Label::new(Some("Site URL"));
+    url_label.set_halign(gtk4::Align::Start);
+    let url_entry = gtk4::Entry::new();
+    url_entry.set_placeholder_text(Some("https://example.com"));
+    url_entry.set_text(prefill.as_deref().unwrap_or(""));
+    let fetch_btn = gtk4::Button::with_label("Fetch");
+    fetch_btn.add_css_class("suggested-action");
+    let url_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    url_entry.set_hexpand(true);
+    url_row.append(&url_entry);
+    url_row.append(&fetch_btn);
+
+    let status = gtk4::Label::new(Some(""));
+    status.add_css_class("dim-label");
+    status.set_halign(gtk4::Align::Start);
+    status.set_wrap(true);
+
+    let name_label = gtk4::Label::new(Some("Name"));
+    name_label.set_halign(gtk4::Align::Start);
+    let name_entry = gtk4::Entry::new();
+    name_entry.set_placeholder_text(Some("Filled in from the site; edit if you like"));
+
+    let tray_check =
+        gtk4::CheckButton::with_label("Close to tray (keep running when the window closes)");
+    let autostart_check = gtk4::CheckButton::with_label("Start at login (hidden in the tray)");
+
+    let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk4::Align::End);
+    buttons.set_margin_top(6);
+    let cancel_btn = gtk4::Button::with_label("Cancel");
+    let create_btn = gtk4::Button::with_label("Create App");
+    create_btn.add_css_class("suggested-action");
+    create_btn.set_sensitive(false);
+    buttons.append(&cancel_btn);
+    buttons.append(&create_btn);
+
+    vbox.append(&url_label);
+    vbox.append(&url_row);
+    vbox.append(&status);
+    vbox.append(&name_label);
+    vbox.append(&name_entry);
+    vbox.append(&tray_check);
+    vbox.append(&autostart_check);
+    vbox.append(&buttons);
+    dialog.set_child(Some(&vbox));
+
+    let discovered: Rc<RefCell<Option<Discovered>>> = Rc::new(RefCell::new(None));
+    let (tx, rx) = channel::<Result<Discovered, String>>();
+    let rx = Rc::new(RefCell::new(rx));
+
+    // Drain discovery results on the main loop.
+    {
+        let status = status.clone();
+        let name_entry = name_entry.clone();
+        let create_btn = create_btn.clone();
+        let fetch_btn = fetch_btn.clone();
+        let discovered = discovered.clone();
+        let rx = rx.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            let pending = rx.borrow().try_recv();
+            match pending {
+                Ok(Ok(d)) => {
+                    status.set_text(&format!("Found: {} — {}", d.suggested_name, d.start_url));
+                    name_entry.set_text(&d.suggested_name);
+                    *discovered.borrow_mut() = Some(d);
+                    create_btn.set_sensitive(true);
+                    fetch_btn.set_sensitive(true);
+                    glib::ControlFlow::Continue
+                }
+                Ok(Err(e)) => {
+                    status.set_text(&format!("Could not fetch: {}", e));
+                    fetch_btn.set_sensitive(true);
+                    glib::ControlFlow::Continue
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                // The dialog is gone; stop draining.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            }
+        });
+    }
+
+    {
+        let status = status.clone();
+        let url_entry = url_entry.clone();
+        let fetch_btn2 = fetch_btn.clone();
+        let tx = tx.clone();
+        let discovered = discovered.clone();
+        fetch_btn.connect_clicked(move |_| {
+            let url = url_entry.text().to_string();
+            if url.trim().is_empty() {
+                status.set_text("Enter a URL first.");
+                return;
+            }
+            *discovered.borrow_mut() = None;
+            fetch_btn2.set_sensitive(false);
+            status.set_text("Fetching…");
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(core::discover(&url));
+            });
+        });
+    }
+    {
+        let dialog2 = dialog.clone();
+        cancel_btn.connect_clicked(move |_| dialog2.close());
+    }
+    {
+        let st = state.clone();
+        let stack = stack.clone();
+        let dialog2 = dialog.clone();
+        let name_entry = name_entry.clone();
+        let discovered = discovered.clone();
+        create_btn.connect_clicked(move |_| {
+            let Some(d) = discovered.borrow().clone() else {
+                return;
+            };
+            let name = {
+                let n = name_entry.text().to_string();
+                if n.trim().is_empty() {
+                    d.suggested_name.clone()
+                } else {
+                    n.trim().to_string()
+                }
+            };
+            let spec = core::CreateSpec {
+                name,
+                start_url: d.start_url.clone(),
+                icon: d.icon.clone(),
+                close_to_tray: tray_check.is_active(),
+                autostart: autostart_check.is_active(),
+            };
+            match core::create_app(spec) {
+                Ok(app) => {
+                    let slug = app.slug.clone();
+                    dialog2.close();
+                    refresh_list(&st, &stack, Some(&slug));
+                    toast(&st, &format!("{} installed", app.name));
+                }
+                Err(e) => toast(&st, &format!("Create failed: {}", e)),
+            }
+        });
+    }
+
+    dialog.present();
+    url_entry.grab_focus();
+    if prefill.is_some() {
+        fetch_btn.emit_clicked();
+    }
+}

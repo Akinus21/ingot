@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Ingot
+Comment=Cast web pages into standalone apps for the Iron runtime
+Exec=ingot
+Icon=com.akinus21.ingot
+Terminal=false
+Categories=Network;Utility;
+Keywords=webapp;pwa;browser;iron;
+StartupWMClass=com.akinus21.ingot

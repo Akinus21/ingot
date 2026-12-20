@@ -1,0 +1,26 @@
+[package]
+name = "ingot"
+version = "0.1.0"
+edition = "2021"
+description = "Ingot — cast web pages into standalone apps for the Iron browser runtime"
+license = "MIT"
+repository = "https://github.com/Akinus21/ingot"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+gtk4 = { version = "0.11", features = ["v4_12"] }
+libadwaita = { version = "0.9", features = ["v1_5"] }
+# Manifest/page discovery and icon download (core.rs). ureq with
+# rustls, matching Iron's choice — no system OpenSSL dependency.
+ureq = { version = "3", features = ["json"] }
+url = "2"
+scraper = "0.22"
+# Icon decode/resize/re-encode to PNG.
+image = "0.25"
+dirs = "6"
+
+[profile.release]
+lto = true
+codegen-units = 1

@@ -1,0 +1,72 @@
+# Ingot
+
+Cast web pages into standalone apps. Ingot is the **manager** half
+of the Iron web-apps system: it discovers a site's web app
+manifest, casts it into a profile and a launcher, and manages the
+installed set. [Iron](https://github.com/Akinus21/Iron) is only
+the **runtime** — it hosts each app as its own chromeless window
+with isolated storage, desktop notifications, and optional
+tray/background mode.
+
+> "Ingot" is a working name.
+
+## How it works
+
+For a given URL, Ingot fetches the page, follows its
+`<link rel="manifest">`, and reads the manifest (name, start_url,
+icons). With no manifest it falls back to the page title and the
+best HTML icon (apple-touch-icon, favicon). The best icon is
+chosen automatically: a scalable SVG or a purpose-"any" PNG at
+192px or larger wins; if a site offers nothing usable, Ingot
+generates a placeholder.
+
+Creating an app writes:
+
+| Piece | Location |
+| --- | --- |
+| Profile | `~/.local/share/iron-webapps/<slug>/` (`app.toml`, icons, WebKit data) |
+| Launcher | `~/.local/share/applications/org.blueak.iron.webapp.<slug>.desktop` |
+| Icons | `~/.local/share/icons/hicolor/<size>x<size>/apps/org.blueak.iron.webapp.<slug>.png` |
+| Autostart (optional) | `~/.config/autostart/org.blueak.iron.webapp.<slug>.desktop` |
+
+The app id `org.blueak.iron.webapp.<slug>` is used identically as
+the GTK application id, the .desktop basename, the
+StartupWMClass, and the icon name, so each app groups, raises,
+and icons as its own program. The full contract lives in Iron's
+`docs/webapps.md`.
+
+## Usage
+
+```text
+ingot                      open the manager window
+ingot <url>                create flow prefilled (Iron's :install-app calls this)
+ingot add <url> [--name N] [--close-to-tray] [--autostart]
+ingot list
+ingot launch <slug>
+ingot set <slug> close_to_tray=true|false
+ingot set <slug> autostart=true|false
+ingot remove <slug> --yes  uninstall (deletes the app's local data)
+```
+
+In the window: arrows move through the list, Enter launches the
+selected app, Ctrl+N casts a new one, Delete uninstalls (with a
+confirmation). Per-app switches toggle close-to-tray and
+start-at-login.
+
+Per-app settings live in the profile's `app.toml`
+(`close_to_tray`, `autostart`); Iron reads them at launch.
+
+## Build
+
+```sh
+cargo build --release   # needs GTK4 and libadwaita dev libraries
+```
+
+Releases are automated like Iron's and Dykem's: every push to
+`main` bumps the patch version, publishes a GitHub release with
+the raw binary, and updates the formula in
+`Akinus21/homebrew-tap`:
+
+```sh
+brew install akinus21/tap/ingot
+```
