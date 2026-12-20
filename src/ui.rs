@@ -15,6 +15,12 @@ use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver};
 
 pub fn run(prefill: Option<String>) -> ExitCode {
+    // First GUI run self-installs Ingot's own launcher and icon
+    // into ~/.local so Ingot appears in the desktop's app
+    // launcher even when the session's XDG_DATA_DIRS does not
+    // include the install prefix. Best-effort: never block the
+    // GUI on it.
+    let _ = core::ensure_self_launcher();
     // HANDLES_COMMAND_LINE so the URL argument Iron's hook passes
     // (`ingot <url>`) is not rejected by GApplication's own argv
     // parsing before activate fires.

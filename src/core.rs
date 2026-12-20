@@ -19,6 +19,10 @@ use std::path::PathBuf;
 pub const APP_ID_PREFIX: &str = "org.blueak.iron.webapp";
 pub const INGOT_APP_ID: &str = "com.akinus21.ingot";
 
+/// Ingot's own icon artwork (the repo asset, also shipped in the
+/// Homebrew formula), embedded so the GUI can self-install it.
+const SELF_ICON_SVG: &[u8] = include_bytes!("../assets/com.akinus21.ingot.svg");
+
 // ---------------------------------------------------------------------------
 // Paths
 // ---------------------------------------------------------------------------
@@ -881,6 +885,159 @@ fn refresh_icon_cache() {
         .output();
 }
 
+/// Ingot's own icon, drawn in the same Purple Haze artwork as
+/// the SVG asset: dark rounded tile, purple border, lime ingot
+/// trapezoid with a lighter top facet, purple underline bar.
+/// Coordinates are in the SVG's 512-space, scaled to `size`.
+pub fn ingot_icon(size: u32) -> image::DynamicImage {
+    let s = size as f32 / 512.0;
+    let mut img = image::RgbaImage::new(size, size);
+    let bg = image::Rgba([0x0C, 0x07, 0x0D, 0xFF]);
+    let purple = image::Rgba([0x6B, 0x3F, 0xA0, 0xFF]);
+    let lime = image::Rgba([0xA8, 0xE0, 0x00, 0xFF]);
+    let lime_hi = image::Rgba([0xCD, 0xF2, 0x7D, 0xFF]);
+    let transparent = image::Rgba([0, 0, 0, 0]);
+    // Inside a rounded rect given by its box and corner radius.
+    let in_rrect = |x: f32, y: f32, lo: f32, hi: f32, r: f32| -> bool {
+        let cx = x.clamp(lo + r, hi - r);
+        let cy = y.clamp(lo + r, hi - r);
+        (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r
+    };
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        let (fx, fy) = (x as f32 / s, y as f32 / s);
+        *px = transparent;
+        if in_rrect(fx, fy, 16.0, 496.0, 88.0) {
+            *px = if in_rrect(fx, fy, 26.0, 486.0, 78.0) {
+                bg
+            } else {
+                purple // border ring
+            };
+        }
+        // Ingot trapezoid: wide top (120..392 @ y190) tapering
+        // to the base (172..340 @ y330).
+        if (190.0..330.0).contains(&fy) {
+            let t = (fy - 190.0) / 140.0;
+            let left = 120.0 + 52.0 * t;
+            let right = 392.0 - 52.0 * t;
+            if (left..=right).contains(&fx) {
+                *px = lime;
+            }
+            // Lighter top facet (120..392 @ y190 -> 140..372 @ y246).
+            if fy < 246.0 {
+                let t2 = (fy - 190.0) / 56.0;
+                let fleft = 120.0 + 20.0 * t2;
+                let fright = 392.0 - 20.0 * t2;
+                if (fleft..=fright).contains(&fx) {
+                    *px = lime_hi;
+                }
+            }
+        }
+        // Purple underline bar: rounded rect
+        // (196,352)-(316,366) with radius 7.
+        let bx = fx.clamp(203.0, 309.0);
+        let by = fy.clamp(359.0, 359.0);
+        if (fx - bx) * (fx - bx) + (fy - by) * (fy - by) <= 49.0 {
+            *px = purple;
+        }
+    }
+    image::DynamicImage::ImageRgba8(img)
+}
+
+fn write_if_changed(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    match std::fs::read(path) {
+        Ok(existing) if existing == bytes => Ok(()),
+        _ => std::fs::write(path, bytes)
+            .map_err(|e| format!("cannot write {}: {}", path.display(), e)),
+    }
+}
+
+/// Install Ingot's own icon into the user's hicolor theme:
+/// the scalable SVG plus drawn PNGs at 128 and 256.
+fn install_self_icons() -> Result<(), String> {
+    let svg_dir = icons_root().join("scalable").join("apps");
+    std::fs::create_dir_all(&svg_dir)
+        .map_err(|e| format!("cannot create {}: {}", svg_dir.display(), e))?;
+    write_if_changed(
+        &svg_dir.join(format!("{}.svg", INGOT_APP_ID)),
+        SELF_ICON_SVG,
+    )?;
+    for size in [128u32, 256] {
+        let dir = icons_root().join(format!("{}x{}", size, size)).join("apps");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        ingot_icon(size)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .map_err(|e| format!("cannot encode icon: {}", e))?;
+        write_if_changed(
+            &dir.join(format!("{}.png", INGOT_APP_ID)),
+            bytes.get_ref(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Decide the new contents of Ingot's own launcher file.
+/// `exec_arg` is the already-quoted absolute path of the
+/// running binary. Returns None when the file must be left
+/// exactly as it is: Exec already points at this binary, or a
+/// foreign file with no Exec line (never stomp hand edits).
+/// When only the Exec path changed, just that line is replaced
+/// and every other line is preserved verbatim.
+fn self_launcher_update(existing: Option<&str>, exec_arg: &str) -> Option<String> {
+    let exec_line = format!("Exec={}", exec_arg);
+    match existing {
+        None => Some(format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=Ingot\n\
+             Comment=Cast web pages into standalone apps for the Iron runtime\n\
+             {exec_line}\n\
+             Icon={INGOT_APP_ID}\n\
+             Terminal=false\n\
+             Categories=Utility;\n\
+             StartupWMClass={INGOT_APP_ID}\n"
+        )),
+        Some(text) => {
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            let pos = lines.iter().position(|l| l.starts_with("Exec="))?;
+            if lines[pos] == exec_line {
+                return None;
+            }
+            lines[pos] = exec_line;
+            let mut out = lines.join("\n");
+            out.push('\n');
+            Some(out)
+        }
+    }
+}
+
+/// First-GUI-run self-install: Ingot's icon in the user's
+/// hicolor theme and a launcher in ~/.local/share/applications
+/// whose Exec is this binary's absolute path, so Ingot appears
+/// in the desktop's app launcher even when the session's
+/// XDG_DATA_DIRS does not include the install prefix (e.g. a
+/// Homebrew prefix). Idempotent; see self_launcher_update for
+/// the no-stomp rules.
+pub fn ensure_self_launcher() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate own binary: {}", e))?;
+    let exec_arg = exec_quote(&exe.to_string_lossy());
+    install_self_icons()?;
+    let dir = applications_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    let path = dir.join(format!("{}.desktop", INGOT_APP_ID));
+    let existing = std::fs::read_to_string(&path).ok();
+    if let Some(text) = self_launcher_update(existing.as_deref(), &exec_arg) {
+        std::fs::write(&path, text)
+            .map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+        validate_desktop(&path);
+    }
+    refresh_icon_cache();
+    Ok(())
+}
+
 /// Uninstall: stop the app's host process if it is running
 /// (window open or tray-resident), then remove the launcher,
 /// autostart entry, hicolor icons, and the profile directory
@@ -1004,6 +1161,27 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         assert!(cmdline_is_host(&eq, app_id, "/p"));
+    }
+
+    #[test]
+    fn self_launcher_create_and_update_rules() {
+        // Missing file: a full entry with the absolute Exec.
+        let created = self_launcher_update(None, "/opt/bin/ingot.bin").unwrap();
+        assert!(created.contains("Exec=/opt/bin/ingot.bin"));
+        assert!(created.contains("Icon=com.akinus21.ingot"));
+        assert!(created.contains("StartupWMClass=com.akinus21.ingot"));
+        assert!(created.contains("Categories=Utility;"));
+        // Same Exec: leave the file untouched.
+        assert!(self_launcher_update(Some(&created), "/opt/bin/ingot.bin").is_none());
+        // Changed Exec path: only the Exec line changes; a
+        // user's other edits survive.
+        let edited = created.replace("Name=Ingot", "Name=My Ingot");
+        let updated = self_launcher_update(Some(&edited), "/new/bin/ingot.bin").unwrap();
+        assert!(updated.contains("Exec=/new/bin/ingot.bin"));
+        assert!(updated.contains("Name=My Ingot"));
+        // Foreign file with no Exec line: never stomp it.
+        assert!(self_launcher_update(Some("[Desktop Entry]\nName=X\n"), "/opt/bin/ingot.bin")
+            .is_none());
     }
 
     #[test]
