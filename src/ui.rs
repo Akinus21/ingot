@@ -6,6 +6,7 @@
 
 use crate::core::{self, Discovered, WebApp};
 use gtk4::prelude::*;
+use libadwaita as adw;
 use gtk4::{gio, glib};
 use std::cell::{Cell, RefCell};
 use std::process::ExitCode;
