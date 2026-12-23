@@ -1,9 +1,10 @@
 //! Ingot's GTK window: a list of installed web apps on the left,
 //! the selected app's details and actions on the right, and a
 //! create dialog (URL -> fetch -> name -> cast). Fully keyboard
-//! operable: arrows move in the list, Enter launches, Ctrl+N
-//! starts a new app, Ctrl+E edits the selected one, Delete
-//! asks to uninstall.
+//! operable: arrows move in the list and selection only shows
+//! the app's details — launching happens solely through the
+//! Launch button. Ctrl+N starts a new app, Ctrl+E edits the
+//! selected one, Delete asks to uninstall.
 
 use crate::core::{self, Discovered, WebApp};
 use gtk4::prelude::*;
@@ -195,15 +196,10 @@ fn build_window(app: &adw::Application, prefill: Option<String>) {
             refresh_detail(&st, &stack);
         });
     }
-    {
-        let st = state.clone();
-        list_box.connect_row_activated(move |_, row| {
-            let slug = row.widget_name().to_string();
-            if !slug.is_empty() {
-                launch(&st, &slug);
-            }
-        });
-    }
+    // Deliberately no connect_row_activated: activating a row
+    // (double-click, Enter, Space) must not launch the app.
+    // Selection shows the details; the Launch button is the
+    // only launch path in the window.
     {
         let st = state.clone();
         state.tray_switch.connect_active_notify(move |sw| {

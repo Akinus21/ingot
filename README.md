@@ -50,11 +50,12 @@ ingot edit <slug> [--name N] [--url U] [--icon PATH] [--mobile|--no-mobile]
 ingot remove <slug> --yes  uninstall (deletes the app's local data)
 ```
 
-In the window: arrows move through the list, Enter launches the
-selected app, Ctrl+N casts a new one, Ctrl+E (or the Edit
-button) edits the selected one, Delete uninstalls (with a
-confirmation). Per-app switches toggle close-to-tray and
-start-at-login.
+In the window: arrows move through the list and selecting an
+app only shows its details — the Launch button is the one
+place that starts an app. Ctrl+N casts a new one, Ctrl+E (or
+the Edit button) edits the selected one, Delete uninstalls
+(with a confirmation). Per-app switches toggle close-to-tray,
+start-at-login, and force-mobile.
 
 Editing an app changes its name, start URL, icon (re-fetched
 from the site or picked from a local image file), and the two
