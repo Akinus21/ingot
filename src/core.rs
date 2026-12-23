@@ -566,6 +566,10 @@ pub fn create_app(spec: CreateSpec) -> Result<WebApp, String> {
         write_launcher(&slug, &cfg, true)?;
     }
     validate_desktop(&applications_dir().join(format!("{}.desktop", app_id)));
+    // A fresh install can reuse a slug whose icon texture the
+    // shell still holds from a previous install (see
+    // restart_shell_for_icon_change).
+    restart_shell_for_icon_change();
 
     get_app(&slug)
 }
@@ -874,6 +878,7 @@ pub fn update_app(slug: &str, spec: EditSpec) -> Result<WebApp, String> {
         remove_hicolor_icons(&app.app_id);
         cfg.icon = write_icon_files(&profile, &app.app_id, &cfg.name, Some(icon))?;
         refresh_icon_cache();
+        restart_shell_for_icon_change();
     }
     cfg.save(&profile)?;
 
@@ -1004,6 +1009,39 @@ fn stop_host_process(app: &WebApp) -> Result<(), String> {
             "could not stop the running {} app: pid(s) {:?} still alive",
             app.name, still
         ))
+    }
+}
+
+/// Restart the Noctalia shell after an icon is installed or
+/// replaced, so the bar picks the new icon up immediately.
+///
+/// Why this is needed: Noctalia's texture cache keys decoded
+/// icons by (path, size, generation), and the generation for a
+/// path only advances when one of its own Image widgets asks
+/// for a reload — the tray widget never does. Rewriting an
+/// icon at the same path (what an edit does: the icon name is
+/// the app id, the size dirs are fixed) therefore leaves the
+/// bar showing the old pixels indefinitely; the theme-change
+/// reload re-resolves the same path and re-acquires the stale
+/// texture. Verified live 2026-12-23 with a throwaway entry:
+/// after an edit the bar kept the old icon through a window
+/// close/reopen and even a full process restart, and only a
+/// fresh shell (or an unrelated cache eviction) showed the
+/// new one. A shell restart rebuilds the cache from disk.
+///
+/// Best-effort: only attempted when the noctalia user service
+/// is active, and any failure is ignored (headless runs,
+/// tests, other shells).
+fn restart_shell_for_icon_change() {
+    let active = std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "noctalia.service"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if active {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "restart", "noctalia.service"])
+            .output();
     }
 }
 
