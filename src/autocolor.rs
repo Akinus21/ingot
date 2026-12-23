@@ -16,21 +16,25 @@
 //!   sanitized the way akspraypaint sanitizes it (spaces to
 //!   underscores); it names the per-theme storage folder.
 //! - Raster icons are recolored with AKSprayPaint
-//!   v0.0.140's recolor method (recolor::recolor_wallpaper's
-//!   quantette fallback path): the icon's dominant colors
-//!   are extracted with quantette k-means, each cluster is
-//!   mapped to a theme color (low-chroma clusters by
-//!   lightness, chromatic ones by hue), and every pixel
-//!   goes through v0.0.140's RELATIVE delta transfer —
-//!   source lightness carried through exactly, hue rotated
-//!   by the anchors' weighted mean hue delta, chroma scaled
-//!   by the weighted anchor chroma ratios, gamut-clamped by
-//!   chroma reduction. (Versions before 0.0.140 used an
-//!   absolute mapping that reassigned lightness from the
-//!   target palette and posterized gradients; do not
-//!   re-port from them.) Ingot uses the deterministic
-//!   quantette fallback rather than the matugen extraction
-//!   recolor_wallpaper tries first, and adds alpha
+//!   v0.0.141's recolor method (recolor::recolor_wallpaper):
+//!   a palette-to-palette recolor. The icon's own color
+//!   scheme is extracted (weighted k-means in Oklab over a
+//!   quantized histogram, deterministic), each source color
+//!   is paired with a theme color by role (lightness first,
+//!   chroma next, hue as tiebreak; neutrals pair only with
+//!   theme neutrals), the paired theme color is relit to
+//!   the source color's lightness with chroma bounded
+//!   relative to the source's, and every pixel is remapped
+//!   through the anchors as a smooth displacement field —
+//!   the pixel keeps its offset from its anchor region
+//!   (shading, texture, gradients) while the region's base
+//!   color becomes the theme color outright. Black and
+//!   white are pinned by synthetic anchors. (v0.0.140's
+//!   relative delta transfer only tinted — hue rotated by
+//!   the mean anchor delta, colors never became the
+//!   theme's; v0.0.139's absolute mapping reassigned
+//!   lightness from the palette and destroyed brightness.
+//!   Do not re-port from either.) Ingot adds alpha
 //!   preservation, which the RGB-only original does not
 //!   need.
 //! - NEVER recolor a recolor: SprayPaint marks its own
@@ -398,32 +402,20 @@ fn store_recolored(
 }
 
 // ---------------------------------------------------------------------------
-// Raster recolor — akspraypaint's OKLCH anchor transfer
-// (utils/recolor.rs: fallback_mappings + transfer_pixel,
-// constants unchanged)
+// Raster recolor — AKSprayPaint v0.0.141's palette-to-palette
+// method (utils/recolor.rs recolor_wallpaper, ported
+// faithfully: extract the image's own scheme, pair clusters
+// to theme slots by role, relight targets to source
+// lightness, remap through a smooth displacement field;
+// neutrals and extremes pinned)
 // ---------------------------------------------------------------------------
 
 mod raster {
     use super::NoctaliaTheme;
     use image::{Rgb, RgbImage};
-    use palette::{FromColor, IntoColor, OklabHue, Oklch, Srgb};
+    use palette::{FromColor, IntoColor, Oklab, OklabHue, Oklch, Srgb};
 
-    /// How sharply the hue/chroma delta field follows the
-    /// nearest anchor. Kept low (2.0) so the field varies
-    /// smoothly across color space and gradients stay
-    /// gradients. (AKSprayPaint v0.0.140 transfer constants;
-    /// the pre-0.0.140 absolute mapping used 8.0 against
-    /// absolute targets and posterized smooth ramps.)
-    pub const DELTA_SHARPNESS: f32 = 2.0;
     pub const EPSILON: f32 = 1e-6;
-    /// Chroma floor for per-anchor chroma ratios, so a
-    /// near-neutral source anchor paired with a chromatic
-    /// target (or the reverse) cannot produce an explosive
-    /// or vanishing ratio.
-    pub const CHROMA_FLOOR: f32 = 0.02;
-    pub const MIN_CHROMA_SCALE: f32 = 0.2;
-    pub const MAX_CHROMA_SCALE: f32 = 3.0;
-    pub const MAX_CHROMA: f32 = 0.4;
 
     pub fn rgb_to_oklch(p: &Rgb<u8>) -> Oklch<f32> {
         let s = Srgb::new(
@@ -479,19 +471,6 @@ mod raster {
         ((dl * dl) + (aa - ba).powi(2) + (ab - bb).powi(2)).sqrt()
     }
 
-    /// Signed smallest rotation from hue `from` to hue `to`,
-    /// in degrees, in (-180, 180].
-    fn signed_hue_delta_deg(from: OklabHue<f32>, to: OklabHue<f32>) -> f32 {
-        let d = (to.into_positive_degrees() - from.into_positive_degrees()) % 360.0;
-        if d > 180.0 {
-            d - 360.0
-        } else if d < -180.0 {
-            d + 360.0
-        } else {
-            d
-        }
-    }
-
     /// Oklch -> linear sRGB with the standard Oklab matrices,
     /// WITHOUT any clamping. (palette 0.7 silently clamps
     /// negative linear channels in its Oklab -> LinSrgb
@@ -534,152 +513,383 @@ mod raster {
         Oklch { chroma: lo, ..c }
     }
 
-    /// Extract dominant colors using quantette k-means,
-    /// returned as OKLCH (akspraypaint's
-    /// extract_quantette_palette).
-    pub fn extract_quantette_palette(input: &RgbImage, num_colors: usize) -> Vec<Oklch<f32>> {
-        use quantette::{PaletteSize, Pipeline, QuantizeMethod};
+    // -----------------------------------------------------------------
+    // Source palette extraction: weighted k-means in Oklab
+    // (AKSprayPaint v0.0.141 extract_source_palette)
+    // -----------------------------------------------------------------
 
-        let raw_pixels: Vec<palette::Srgb<u8>> = input
-            .pixels()
-            .map(|p| palette::Srgb::new(p[0], p[1], p[2]))
-            .collect();
+    /// Number of dominant colors extracted from the source image.
+    const PALETTE_COLORS: usize = 14;
+    /// Extraction works on a copy downscaled to at most this
+    /// many pixels on its long edge — clustering does not need
+    /// full resolution.
+    const EXTRACT_MAX_DIM: u32 = 256;
+    /// Oklab histogram quantization for clustering (bins per unit).
+    const HISTOGRAM_BIN_SCALE: f32 = 48.0;
+    const KMEANS_MAX_ITERS: usize = 100;
 
-        if raw_pixels.is_empty() {
+    /// A source color counts as neutral below this chroma, and
+    /// may then only pair with a theme color below
+    /// NEUTRAL_TARGET_CHROMA.
+    const NEUTRAL_SOURCE_CHROMA: f32 = 0.03;
+    const NEUTRAL_TARGET_CHROMA: f32 = 0.09;
+
+    /// Pairing cost weights: lightness first (structure/role),
+    /// chroma second, hue only as a gated tiebreak.
+    const COST_W_LIGHTNESS: f32 = 1.0;
+    const COST_W_CHROMA: f32 = 0.5;
+    const COST_W_HUE: f32 = 0.3;
+
+    /// Bounds on how far a target anchor's chroma may move
+    /// relative to the source anchor's own chroma: out_chroma
+    /// is clamped into [RATIO_MIN * src - MIN_SLACK,
+    /// RATIO_MAX * src + SLACK].
+    pub const CHROMA_RATIO_MAX: f32 = 1.6;
+    pub const CHROMA_RATIO_SLACK: f32 = 0.015;
+    const CHROMA_RATIO_MIN: f32 = 0.55;
+    const CHROMA_RATIO_MIN_SLACK: f32 = 0.01;
+
+    /// Displacement field shape: weight = 1 / (dist² + FIELD_RADIUS²)^SHARPNESS.
+    const FIELD_RADIUS: f32 = 0.04;
+    const FIELD_SHARPNESS: f32 = 2.0;
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct PaletteColor {
+        pub lab: Oklab<f32>,
+        pub weight: f32,
+    }
+
+    /// Quantized Oklab histogram bins: bin -> (sum L, sum a, sum b, count).
+    type HistogramBins = std::collections::BTreeMap<(i32, i32, i32), (f64, f64, f64, u64)>;
+
+    /// Deterministic RNG (xorshift64*) so extraction — and
+    /// therefore the recolor — is reproducible.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn next_f32(&mut self) -> f32 {
+            (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+        }
+    }
+
+    pub fn rgb_to_oklab(p: &Rgb<u8>) -> Oklab<f32> {
+        let s = Srgb::new(
+            p[0] as f32 / 255.0,
+            p[1] as f32 / 255.0,
+            p[2] as f32 / 255.0,
+        );
+        Oklab::from_color(s.into_linear())
+    }
+
+    fn oklab_dist2(a: &Oklab<f32>, b: &Oklab<f32>) -> f32 {
+        let dl = a.l - b.l;
+        let da = a.a - b.a;
+        let db = a.b - b.b;
+        dl * dl + da * da + db * db
+    }
+
+    /// Extract the image's own dominant colors: weighted
+    /// k-means in Oklab over a quantized color histogram of a
+    /// downscaled copy — its darks, lights, neutrals, and
+    /// saturated accents as they actually are.
+    pub fn extract_source_palette(input: &RgbImage) -> Vec<PaletteColor> {
+        let (w, h) = input.dimensions();
+        let small = if w.max(h) > EXTRACT_MAX_DIM {
+            let scale = EXTRACT_MAX_DIM as f32 / w.max(h) as f32;
+            let nw = ((w as f32 * scale).round() as u32).max(1);
+            let nh = ((h as f32 * scale).round() as u32).max(1);
+            image::imageops::resize(input, nw, nh, image::imageops::FilterType::Triangle)
+        } else {
+            input.clone()
+        };
+
+        // Quantized Oklab histogram: bin -> (sum L, sum a, sum b, count).
+        // BTreeMap keeps iteration order deterministic.
+        let mut bins: HistogramBins = std::collections::BTreeMap::new();
+        for pixel in small.pixels() {
+            let lab = rgb_to_oklab(pixel);
+            let key = (
+                (lab.l * HISTOGRAM_BIN_SCALE).round() as i32,
+                (lab.a * HISTOGRAM_BIN_SCALE).round() as i32,
+                (lab.b * HISTOGRAM_BIN_SCALE).round() as i32,
+            );
+            let e = bins.entry(key).or_insert((0.0, 0.0, 0.0, 0));
+            e.0 += lab.l as f64;
+            e.1 += lab.a as f64;
+            e.2 += lab.b as f64;
+            e.3 += 1;
+        }
+        if bins.is_empty() {
             return Vec::new();
         }
 
-        let palette_size = PaletteSize::from_u8_clamped(num_colors as u8);
-
-        let palette = Pipeline::new()
-            .palette_size(palette_size)
-            .quantize_method(QuantizeMethod::kmeans())
-            .input_slice(&raw_pixels)
-            .expect("valid slice input")
-            .output_srgb8_palette();
-
-        palette
-            .into_iter()
-            .map(|rgb| {
-                let s = palette::Srgb::new(
-                    rgb.red as f32 / 255.0,
-                    rgb.green as f32 / 255.0,
-                    rgb.blue as f32 / 255.0,
-                );
-                Oklch::from_color(s.into_linear())
+        let pts: Vec<Oklab<f32>> = bins
+            .values()
+            .map(|&(sl, sa, sb, n)| {
+                let n = n as f64;
+                Oklab {
+                    l: (sl / n) as f32,
+                    a: (sa / n) as f32,
+                    b: (sb / n) as f32,
+                }
             })
-            .collect()
-    }
-
-    fn build_identity_mappings(theme: &NoctaliaTheme) -> Vec<(Oklch<f32>, Oklch<f32>)> {
-        theme
-            .palette()
-            .into_iter()
-            .map(|c| {
-                let oklch = rgb_to_oklch(&Rgb(c));
-                (oklch, oklch)
-            })
-            .collect()
-    }
-
-    /// akspraypaint's fallback_mappings: quantette clusters,
-    /// each mapped to a theme color — neutrals (chroma <
-    /// 0.06) by lightness, chromatic colors by hue.
-    pub fn fallback_mappings(
-        input: &RgbImage,
-        theme: &NoctaliaTheme,
-    ) -> Vec<(Oklch<f32>, Oklch<f32>)> {
-        const NUM_COLORS: usize = 7;
-
-        let clusters = extract_quantette_palette(input, NUM_COLORS);
-
-        if clusters.is_empty() {
-            return build_identity_mappings(theme);
-        }
-
-        let theme_colors: Vec<Oklch<f32>> = theme
-            .palette()
-            .into_iter()
-            .map(|c| rgb_to_oklch(&Rgb(c)))
             .collect();
+        let wts: Vec<f64> = bins.values().map(|&(_, _, _, n)| n as f64).collect();
+        let total: f64 = wts.iter().sum();
 
-        clusters
+        let k = PALETTE_COLORS.min(pts.len());
+        let mut rng = Rng(0x853c_49e6_748f_ea9b);
+
+        // k-means++ seeding, weighted by bin counts.
+        let pick_weighted = |rng: &mut Rng, weights: &[f64]| -> usize {
+            let sum: f64 = weights.iter().sum();
+            let mut roll = rng.next_f32() as f64 * sum;
+            for (i, w) in weights.iter().enumerate() {
+                roll -= w;
+                if roll <= 0.0 {
+                    return i;
+                }
+            }
+            weights.len() - 1
+        };
+
+        let mut centers: Vec<Oklab<f32>> = Vec::with_capacity(k);
+        let first = pick_weighted(&mut rng, &wts);
+        centers.push(pts[first]);
+        let mut d2: Vec<f64> = pts
             .iter()
-            .map(|&cluster| {
-                let target = if cluster.chroma < 0.06 {
-                    theme_colors
-                        .iter()
-                        .min_by(|a, b| {
-                            let da = (a.l - cluster.l).abs();
-                            let db = (b.l - cluster.l).abs();
-                            da.partial_cmp(&db).unwrap()
-                        })
-                        .copied()
-                        .unwrap_or(cluster)
-                } else {
-                    theme_colors
-                        .iter()
-                        .min_by(|a, b| {
-                            let da = hue_dist(cluster.hue, a.hue);
-                            let db = hue_dist(cluster.hue, b.hue);
-                            da.partial_cmp(&db).unwrap()
-                        })
-                        .copied()
-                        .unwrap_or(cluster)
-                };
-                (cluster, target)
+            .map(|p| oklab_dist2(p, &pts[first]) as f64)
+            .collect();
+        while centers.len() < k {
+            let probs: Vec<f64> = d2.iter().zip(&wts).map(|(d, w)| d * w).collect();
+            if probs.iter().sum::<f64>() <= 0.0 {
+                break;
+            }
+            let idx = pick_weighted(&mut rng, &probs);
+            centers.push(pts[idx]);
+            for (i, p) in pts.iter().enumerate() {
+                d2[i] = d2[i].min(oklab_dist2(p, &pts[idx]) as f64);
+            }
+        }
+
+        // Lloyd's iterations, weighted.
+        let mut cluster_weight = vec![0f64; centers.len()];
+        for _ in 0..KMEANS_MAX_ITERS {
+            let mut sums = vec![(0f64, 0f64, 0f64, 0f64); centers.len()];
+            for (p, w) in pts.iter().zip(&wts) {
+                let mut best = 0usize;
+                let mut best_d = f32::MAX;
+                for (j, c) in centers.iter().enumerate() {
+                    let d = oklab_dist2(p, c);
+                    if d < best_d {
+                        best_d = d;
+                        best = j;
+                    }
+                }
+                let s = &mut sums[best];
+                s.0 += p.l as f64 * w;
+                s.1 += p.a as f64 * w;
+                s.2 += p.b as f64 * w;
+                s.3 += w;
+            }
+            let mut max_shift = 0f32;
+            for (j, s) in sums.iter().enumerate() {
+                cluster_weight[j] = s.3;
+                if s.3 > 0.0 {
+                    let new = Oklab {
+                        l: (s.0 / s.3) as f32,
+                        a: (s.1 / s.3) as f32,
+                        b: (s.2 / s.3) as f32,
+                    };
+                    max_shift = max_shift.max(oklab_dist2(&new, &centers[j]).sqrt());
+                    centers[j] = new;
+                }
+            }
+            if max_shift < 1e-5 {
+                break;
+            }
+        }
+
+        let mut palette: Vec<PaletteColor> = centers
+            .into_iter()
+            .zip(&cluster_weight)
+            .filter(|&(_, &w)| w > 0.0)
+            .map(|(lab, &w)| PaletteColor {
+                lab,
+                weight: (w / total) as f32,
             })
-            .collect()
+            .collect();
+        palette.sort_by(|a, b| b.weight.partial_cmp(&a.weight).unwrap());
+        palette
     }
 
-    /// AKSprayPaint v0.0.140's transfer_pixel: a RELATIVE
-    /// (delta) transfer, not an absolute reassignment.
-    /// Lightness is carried through untouched (out.l ==
-    /// orig.l); hue is rotated by the circular weighted mean
-    /// of the anchors' signed hue deltas; chroma is scaled
-    /// by the weighted geometric mean of the anchors' chroma
-    /// ratios. The result is gamut-clamped by reducing
-    /// chroma, never by clipping RGB channels. (The
-    /// pre-0.0.140 absolute mapping reassigned lightness from
-    /// the target anchors and posterized gradients; this
-    /// delta form is the fix.)
-    pub fn transfer_pixel(orig: Oklch<f32>, mappings: &[(Oklch<f32>, Oklch<f32>)]) -> Rgb<u8> {
+    // -----------------------------------------------------------------
+    // Pairing and anchor construction
+    // -----------------------------------------------------------------
+
+    /// The theme colors a source color may pair with, in slot order.
+    fn theme_targets(theme: &NoctaliaTheme) -> Vec<(&'static str, Oklch<f32>)> {
+        vec![
+            ("primary", rgb_to_oklch(&Rgb(theme.primary))),
+            ("on_primary", rgb_to_oklch(&Rgb(theme.on_primary))),
+            ("surface", rgb_to_oklch(&Rgb(theme.surface))),
+            ("on_surface", rgb_to_oklch(&Rgb(theme.on_surface))),
+            ("surface_variant", rgb_to_oklch(&Rgb(theme.surface_variant))),
+            (
+                "on_surface_variant",
+                rgb_to_oklch(&Rgb(theme.on_surface_variant)),
+            ),
+            ("error", rgb_to_oklch(&Rgb(theme.error))),
+        ]
+    }
+
+    /// Pair one source color with its theme color by role:
+    /// lightness (structure) dominates, chroma difference is
+    /// next, hue proximity breaks ties. Near-neutral sources
+    /// only consider the theme's low-chroma colors, so they
+    /// land on theme neutrals.
+    fn pair_target(src: &Oklch<f32>, targets: &[(&'static str, Oklch<f32>)]) -> usize {
+        let src_c = src.chroma;
+        let neutral_only = src_c < NEUTRAL_SOURCE_CHROMA
+            && targets
+                .iter()
+                .any(|(_, t)| t.chroma < NEUTRAL_TARGET_CHROMA);
+
+        let mut best_idx = 0;
+        let mut best_cost = f32::MAX;
+        for (i, (_, tgt)) in targets.iter().enumerate() {
+            if neutral_only && tgt.chroma >= NEUTRAL_TARGET_CHROMA {
+                continue;
+            }
+            let dh = hue_dist(src.hue, tgt.hue) / 180.0;
+            let gate = (src_c / 0.08).min(1.0) * (tgt.chroma / 0.08).min(1.0);
+            let cost = COST_W_LIGHTNESS * (src.l - tgt.l).abs()
+                + COST_W_CHROMA * (src_c - tgt.chroma).abs()
+                + COST_W_HUE * dh * gate;
+            if cost < best_cost {
+                best_cost = cost;
+                best_idx = i;
+            }
+        }
+        best_idx
+    }
+
+    /// Move a theme color to the source anchor's lightness,
+    /// along the theme color's own hue: the anchor target is
+    /// the theme color itself, at the source's tonal position.
+    /// Chroma is the target's, bounded relative to the
+    /// source's own chroma, then gamut-fitted.
+    fn relight_target(tgt: &Oklch<f32>, src: &PaletteColor) -> Oklab<f32> {
+        let src_lch = Oklch::from_color(src.lab);
+        let hi = CHROMA_RATIO_MAX * src_lch.chroma + CHROMA_RATIO_SLACK;
+        let lo = (CHROMA_RATIO_MIN * src_lch.chroma - CHROMA_RATIO_MIN_SLACK).max(0.0);
+        let chroma = tgt.chroma.clamp(lo, hi);
+        let fitted = gamut_clamp(Oklch {
+            l: src_lch.l,
+            chroma,
+            hue: tgt.hue,
+        });
+        Oklab::from_color(fitted)
+    }
+
+    /// Build the (source, target) anchor pairs for an image:
+    /// one per extracted cluster, plus synthetic black→black
+    /// and white→white anchors pinning the extremes.
+    pub fn build_anchors(
+        clusters: &[PaletteColor],
+        theme: &NoctaliaTheme,
+    ) -> Vec<(Oklab<f32>, Oklab<f32>)> {
+        let targets = theme_targets(theme);
+        let mut anchors: Vec<(Oklab<f32>, Oklab<f32>)> = Vec::with_capacity(clusters.len() + 2);
+
+        for cluster in clusters {
+            let src_lch = Oklch::from_color(cluster.lab);
+            let idx = pair_target(&src_lch, &targets);
+            let (_, tgt) = &targets[idx];
+            let target = relight_target(tgt, cluster);
+            anchors.push((cluster.lab, target));
+        }
+
+        // Pin the extremes: black stays black, white stays white.
+        let black = Oklab {
+            l: 0.0,
+            a: 0.0,
+            b: 0.0,
+        };
+        let white = Oklab {
+            l: 1.0,
+            a: 0.0,
+            b: 0.0,
+        };
+        anchors.push((black, black));
+        anchors.push((white, white));
+        anchors
+    }
+
+    // -----------------------------------------------------------------
+    // Transfer
+    // -----------------------------------------------------------------
+
+    /// Displace one pixel by the anchors' blended (target −
+    /// source) delta in Oklab. The pixel's offset from its
+    /// local anchor blend — its shading and texture within
+    /// the region — is preserved; the region's base color
+    /// becomes the theme color. The field is a smooth rational
+    /// function of the input color, so gradients map to
+    /// gradients.
+    pub fn transfer_pixel(orig: Oklab<f32>, anchors: &[(Oklab<f32>, Oklab<f32>)]) -> Rgb<u8> {
         let mut total_w = 0.0f32;
-        let mut hue_x = 0.0f32;
-        let mut hue_y = 0.0f32;
-        let mut log_chroma_scale = 0.0f32;
+        let mut dl = 0.0f32;
+        let mut da = 0.0f32;
+        let mut db = 0.0f32;
 
-        for (src, tgt) in mappings {
-            let dist = oklch_dist(&orig, src).max(EPSILON);
-            let w = 1.0 / dist.powf(DELTA_SHARPNESS);
+        for (src, tgt) in anchors {
+            let d2 = oklab_dist2(&orig, src);
+            let w = 1.0 / (d2 + FIELD_RADIUS * FIELD_RADIUS).powf(FIELD_SHARPNESS);
             total_w += w;
-
-            let dh = signed_hue_delta_deg(src.hue, tgt.hue).to_radians();
-            hue_x += w * dh.cos();
-            hue_y += w * dh.sin();
-
-            let ratio = ((tgt.chroma + CHROMA_FLOOR) / (src.chroma + CHROMA_FLOOR))
-                .clamp(MIN_CHROMA_SCALE, MAX_CHROMA_SCALE);
-            log_chroma_scale += w * ratio.ln();
+            dl += w * (tgt.l - src.l);
+            da += w * (tgt.a - src.a);
+            db += w * (tgt.b - src.b);
         }
 
-        if total_w <= 0.0 {
-            return oklch_to_rgb(&orig);
+        if total_w <= EPSILON {
+            return oklch_to_rgb(&gamut_clamp(Oklch::from_color(orig)));
         }
 
-        let hue_shift_deg = if hue_x * hue_x + hue_y * hue_y > EPSILON {
-            hue_y.atan2(hue_x).to_degrees()
-        } else {
-            0.0
+        let out = Oklab {
+            l: orig.l + dl / total_w,
+            a: orig.a + da / total_w,
+            b: orig.b + db / total_w,
         };
-        let chroma_scale = (log_chroma_scale / total_w).exp();
+        oklch_to_rgb(&gamut_clamp(Oklch::from_color(out)))
+    }
 
-        let out = Oklch {
-            l: orig.l,
-            chroma: (orig.chroma * chroma_scale).min(MAX_CHROMA),
-            hue: OklabHue::from_degrees(orig.hue.into_positive_degrees() + hue_shift_deg),
-        };
-        oklch_to_rgb(&gamut_clamp(out))
+    /// Whole-image recolor — AKSprayPaint v0.0.141's
+    /// recolor_wallpaper: extract the source palette, build
+    /// the anchors, remap every pixel. recolor_icon runs the
+    /// same anchors per pixel over the RGBA image so alpha
+    /// survives; this entry point serves the tests.
+    #[cfg(test)]
+    pub fn recolor_image(input: &RgbImage, theme: &NoctaliaTheme) -> RgbImage {
+        let clusters = extract_source_palette(input);
+        let anchors = build_anchors(&clusters, theme);
+
+        let (width, height) = input.dimensions();
+        let mut output = RgbImage::new(width, height);
+        for (x, y, pixel) in input.enumerate_pixels() {
+            let orig = rgb_to_oklab(pixel);
+            output.put_pixel(x, y, transfer_pixel(orig, &anchors));
+        }
+        output
     }
 
     /// Minimum OKLCH lightness separation between an icon's
@@ -1109,14 +1319,15 @@ pub fn recolor_icon(
     if !any_opaque {
         return Ok((bytes.to_vec(), kind.clone()));
     }
-    let mappings = raster::fallback_mappings(&rgb_img, theme);
+    let clusters = raster::extract_source_palette(&rgb_img);
+    let anchors = raster::build_anchors(&clusters, theme);
     let mut out = rgba;
     for p in out.pixels_mut() {
         if p[3] == 0 {
             continue;
         }
-        let orig = raster::rgb_to_oklch(&image::Rgb([p[0], p[1], p[2]]));
-        let t = raster::transfer_pixel(orig, &mappings);
+        let orig = raster::rgb_to_oklab(&image::Rgb([p[0], p[1], p[2]]));
+        let t = raster::transfer_pixel(orig, &anchors);
         p[0] = t[0];
         p[1] = t[1];
         p[2] = t[2];
@@ -1700,30 +1911,229 @@ mod tests {
         assert_eq!(img, before);
     }
 
-    #[test]
-    fn raster_transfer_preserves_lightness() {
-        // The v0.0.140 delta transfer's defining property:
-        // a pixel's OKLCH lightness is carried through
-        // exactly (up to sRGB quantization), never reassigned
-        // from the target palette — the pre-0.0.140 absolute
-        // mapping destroyed brightness this way.
-        let theme = theme();
-        let mut img = image::RgbImage::new(8, 8);
-        for (x, _, p) in img.enumerate_pixels_mut() {
-            let v = (30 + x * 30) as u8;
-            *p = image::Rgb([v / 3, v / 2, v]);
+    // -----------------------------------------------------------------
+    // Raster recolor tests — ported from AKSprayPaint
+    // v0.0.141's recolor suite (same fixtures, same bars).
+    // -----------------------------------------------------------------
+
+    /// Gabriel's Purple Haze (dark) — the scheme the Niello
+    /// emblem is already painted in.
+    fn purple_haze() -> NoctaliaTheme {
+        NoctaliaTheme {
+            primary: [168, 224, 0],
+            on_primary: [12, 14, 0],
+            surface: [11, 7, 13],
+            on_surface: [173, 155, 187],
+            surface_variant: [36, 19, 48],
+            on_surface_variant: [152, 120, 192],
+            error: [255, 60, 78],
         }
-        let mappings = raster::fallback_mappings(&img, &theme);
-        for (_, _, p) in img.enumerate_pixels() {
-            let orig = raster::rgb_to_oklch(p);
-            let out = raster::transfer_pixel(orig, &mappings);
-            let back = raster::rgb_to_oklch(&out);
+    }
+
+    /// Rosé Pine (dark), Noctalia's slot mapping.
+    fn rose_pine() -> NoctaliaTheme {
+        NoctaliaTheme {
+            primary: [235, 188, 186],
+            on_primary: [25, 23, 36],
+            surface: [25, 23, 36],
+            on_surface: [224, 222, 244],
+            surface_variant: [38, 35, 58],
+            on_surface_variant: [144, 140, 170],
+            error: [235, 111, 146],
+        }
+    }
+
+    fn block_image(colors: &[[u8; 3]], block: u32) -> image::RgbImage {
+        let n = colors.len() as u32;
+        let mut img = image::RgbImage::new(block * n, block);
+        for (i, c) in colors.iter().enumerate() {
+            for x in i as u32 * block..(i as u32 + 1) * block {
+                for y in 0..block {
+                    img.put_pixel(x, y, image::Rgb(*c));
+                }
+            }
+        }
+        img
+    }
+
+    fn center_pixel(img: &image::RgbImage, idx: u32, block: u32) -> image::Rgb<u8> {
+        *img.get_pixel(idx * block + block / 2, block / 2)
+    }
+
+    fn channel_sum_diff(a: image::Rgb<u8>, b: image::Rgb<u8>) -> i32 {
+        (0..3).map(|i| (a[i] as i32 - b[i] as i32).abs()).sum()
+    }
+
+    #[test]
+    fn extraction_is_deterministic_and_weighted() {
+        // Four equal blocks: black, white, lime, purple.
+        let img = block_image(
+            &[[0, 0, 0], [255, 255, 255], [168, 224, 0], [107, 63, 160]],
+            32,
+        );
+        let a = raster::extract_source_palette(&img);
+        let b = raster::extract_source_palette(&img);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.lab, y.lab);
+            assert_eq!(x.weight, y.weight);
+        }
+        // Four dominant colors, each near a quarter of the image.
+        assert!(a.len() >= 4, "expected >= 4 clusters, got {}", a.len());
+        let total: f32 = a.iter().map(|c| c.weight).sum();
+        assert!((total - 1.0).abs() < 0.01);
+        for c in a.iter().take(4) {
             assert!(
-                (back.l - orig.l).abs() < 0.02,
-                "lightness must survive: {} -> {}",
-                orig.l,
-                back.l
+                (c.weight - 0.25).abs() < 0.06,
+                "top cluster weight {} not near 0.25",
+                c.weight
             );
         }
+    }
+
+    #[test]
+    fn identity_scheme_is_near_identity() {
+        // The emblem's own colors recolored to Purple Haze —
+        // the scheme they were drawn from. A palette-to-palette
+        // recolor must leave an already-on-scheme image
+        // essentially alone.
+        let colors: [[u8; 3]; 7] = [
+            [11, 7, 13],     // Purple Haze surface / emblem background
+            [168, 224, 0],   // lime inlay
+            [107, 63, 160],  // emblem purple
+            [192, 192, 200], // silver
+            [52, 84, 58],    // emblem filigree green (dark, muted)
+            [0, 0, 0],
+            [255, 255, 255],
+        ];
+        let img = block_image(&colors, 24);
+        let out = raster::recolor_image(&img, &purple_haze());
+        for (i, c) in colors.iter().enumerate() {
+            let got = center_pixel(&out, i as u32, 24);
+            let orig = image::Rgb(*c);
+            let dl = (raster::rgb_to_oklch(&got).l - raster::rgb_to_oklch(&orig).l).abs();
+            assert!(
+                dl <= 0.025,
+                "block {:?} lightness moved {} -> {} (dL {})",
+                c,
+                raster::rgb_to_oklch(&orig).l,
+                raster::rgb_to_oklch(&got).l,
+                dl
+            );
+            assert!(
+                channel_sum_diff(got, orig) <= 40,
+                "block {:?} changed too much under its own scheme: {:?}",
+                c,
+                got.0
+            );
+        }
+    }
+
+    #[test]
+    fn cross_theme_recolor_moves_hue_and_keeps_structure() {
+        // Emblem colors taken to Rosé Pine: a genuine recolor —
+        // hues land in the new scheme — while extremes and
+        // lightness hold.
+        let purple = image::Rgb([107, 63, 160]);
+        let lime = image::Rgb([168, 224, 0]);
+        let img = block_image(&[purple.0, lime.0, [0, 0, 0], [255, 255, 255]], 24);
+        let out = raster::recolor_image(&img, &rose_pine());
+
+        let out_purple = raster::rgb_to_oklch(&center_pixel(&out, 0, 24));
+        let in_purple = raster::rgb_to_oklch(&purple);
+        assert!(
+            raster::hue_dist(out_purple.hue, in_purple.hue) > 8.0,
+            "purple hue barely moved: {:.0}° -> {:.0}°",
+            in_purple.hue.into_positive_degrees(),
+            out_purple.hue.into_positive_degrees()
+        );
+        assert!(
+            (out_purple.l - in_purple.l).abs() <= 0.03,
+            "purple lightness moved: {} -> {}",
+            in_purple.l,
+            out_purple.l
+        );
+
+        let out_lime = raster::rgb_to_oklch(&center_pixel(&out, 1, 24));
+        let in_lime = raster::rgb_to_oklch(&lime);
+        assert!(
+            raster::hue_dist(out_lime.hue, in_lime.hue) > 40.0,
+            "lime inlay should adopt the theme accent hue: {:.0}° -> {:.0}°",
+            in_lime.hue.into_positive_degrees(),
+            out_lime.hue.into_positive_degrees()
+        );
+        assert!((out_lime.l - in_lime.l).abs() <= 0.03);
+
+        let out_black = center_pixel(&out, 2, 24);
+        assert!(
+            out_black.0.iter().all(|&v| v <= 16),
+            "black did not stay black: {:?}",
+            out_black.0
+        );
+        let out_white = center_pixel(&out, 3, 24);
+        assert!(
+            out_white.0.iter().all(|&v| v >= 240),
+            "white did not stay white: {:?}",
+            out_white.0
+        );
+    }
+
+    #[test]
+    fn muted_source_chroma_stays_bounded() {
+        // Skin-tone-like muted warm color taken to Purple Haze,
+        // whose only warm slot is the vivid error red. The pixel
+        // must adopt the warm hue family without its chroma
+        // exploding to the slot's full saturation.
+        let skin = image::Rgb([198, 144, 112]);
+        let img = block_image(&[skin.0], 24);
+        let out = raster::recolor_image(&img, &purple_haze());
+        let got = raster::rgb_to_oklch(&center_pixel(&out, 0, 24));
+        let orig = raster::rgb_to_oklch(&skin);
+        assert!(
+            got.chroma
+                <= raster::CHROMA_RATIO_MAX * orig.chroma + raster::CHROMA_RATIO_SLACK + 0.02,
+            "chroma exploded: {} -> {}",
+            orig.chroma,
+            got.chroma
+        );
+        assert!(
+            raster::hue_dist(got.hue, orig.hue) > 4.0,
+            "hue should still move toward the theme: {:.0}° -> {:.0}°",
+            orig.hue.into_positive_degrees(),
+            got.hue.into_positive_degrees()
+        );
+        assert!((got.l - orig.l).abs() <= 0.03);
+    }
+
+    #[test]
+    fn gray_ramp_stays_smooth_and_monotonic() {
+        // A smooth ramp must not posterize under a foreign
+        // theme: outputs stay monotonic in lightness and keep
+        // their steps.
+        let steps = 64u32;
+        let mut img = image::RgbImage::new(steps * 4, 4);
+        for i in 0..steps {
+            let v = (i as f32 / (steps - 1) as f32 * 255.0).round() as u8;
+            for x in i * 4..(i + 1) * 4 {
+                for y in 0..4 {
+                    img.put_pixel(x, y, image::Rgb([v, v, v]));
+                }
+            }
+        }
+        let out = raster::recolor_image(&img, &rose_pine());
+        let mut prev_l = -1.0f32;
+        let mut distinct = std::collections::HashSet::new();
+        for i in 0..steps {
+            let p = *out.get_pixel(i * 4 + 2, 2);
+            let l = raster::rgb_to_oklch(&p).l;
+            assert!(l >= prev_l - 0.005, "ramp not monotonic at step {}", i);
+            prev_l = l;
+            distinct.insert(p.0);
+        }
+        assert!(
+            distinct.len() >= steps as usize - 4,
+            "ramp collapsed: only {} distinct outputs",
+            distinct.len()
+        );
     }
 }
