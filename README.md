@@ -45,13 +45,21 @@ ingot list
 ingot launch <slug>
 ingot set <slug> close_to_tray=true|false
 ingot set <slug> autostart=true|false
+ingot edit <slug> [--name N] [--url U] [--icon PATH]
 ingot remove <slug> --yes  uninstall (deletes the app's local data)
 ```
 
 In the window: arrows move through the list, Enter launches the
-selected app, Ctrl+N casts a new one, Delete uninstalls (with a
+selected app, Ctrl+N casts a new one, Ctrl+E (or the Edit
+button) edits the selected one, Delete uninstalls (with a
 confirmation). Per-app switches toggle close-to-tray and
 start-at-login.
+
+Editing an app changes its name, start URL, icon (re-fetched
+from the site or picked from a local image file), and the two
+flags, in place: the app keeps its slug, profile, and local
+data, and the updated values show up in the list and the
+launchers immediately, with no reinstall.
 
 Per-app settings live in the profile's `app.toml`
 (`close_to_tray`, `autostart`); Iron reads them at launch.

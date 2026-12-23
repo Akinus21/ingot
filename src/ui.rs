@@ -2,17 +2,18 @@
 //! the selected app's details and actions on the right, and a
 //! create dialog (URL -> fetch -> name -> cast). Fully keyboard
 //! operable: arrows move in the list, Enter launches, Ctrl+N
-//! starts a new app, Delete asks to uninstall.
+//! starts a new app, Ctrl+E edits the selected one, Delete
+//! asks to uninstall.
 
 use crate::core::{self, Discovered, WebApp};
 use gtk4::prelude::*;
+use gtk4::{gio, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use gtk4::{gio, glib};
 use std::cell::{Cell, RefCell};
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::channel;
 
 pub fn run(prefill: Option<String>) -> ExitCode {
     // First GUI run self-installs Ingot's own launcher and icon
@@ -123,9 +124,11 @@ fn build_window(app: &adw::Application, prefill: Option<String>) {
     actions.set_margin_top(12);
     let launch_btn = gtk4::Button::with_label("Launch");
     launch_btn.add_css_class("suggested-action");
+    let edit_btn = gtk4::Button::with_label("Edit");
     let uninstall_btn = gtk4::Button::with_label("Uninstall");
     uninstall_btn.add_css_class("destructive-action");
     actions.append(&launch_btn);
+    actions.append(&edit_btn);
     actions.append(&uninstall_btn);
     detail_box.append(&actions);
 
@@ -226,6 +229,15 @@ fn build_window(app: &adw::Application, prefill: Option<String>) {
     {
         let st = state.clone();
         let stack = stack.clone();
+        edit_btn.connect_clicked(move |_| {
+            if let Some(slug) = st.selected.borrow().clone() {
+                show_edit_dialog(&st, &stack, &slug);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let stack = stack.clone();
         uninstall_btn.connect_clicked(move |_| {
             if let Some(slug) = st.selected.borrow().clone() {
                 confirm_uninstall(&st, &stack, &slug);
@@ -249,6 +261,12 @@ fn build_window(app: &adw::Application, prefill: Option<String>) {
             if ctrl && key == gtk4::gdk::Key::n {
                 show_create_dialog(&st, &stack, None);
                 return glib::Propagation::Stop;
+            }
+            if ctrl && key == gtk4::gdk::Key::e {
+                if let Some(slug) = st.selected.borrow().clone() {
+                    show_edit_dialog(&st, &stack, &slug);
+                    return glib::Propagation::Stop;
+                }
             }
             if key == gtk4::gdk::Key::Delete {
                 if let Some(slug) = st.selected.borrow().clone() {
@@ -592,4 +610,255 @@ fn show_create_dialog(state: &Rc<State>, stack: &gtk4::Stack, prefill: Option<St
     if prefill.is_some() {
         fetch_btn.emit_clicked();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Edit dialog
+// ---------------------------------------------------------------------------
+
+/// Show icon bytes in the edit dialog's preview, via a temp
+/// file (gdk-pixbuf sniffs the real format from the bytes).
+fn preview_icon_bytes(image: &gtk4::Image, bytes: &[u8], kind: &core::IconKind) {
+    let ext = if *kind == core::IconKind::Svg {
+        "svg"
+    } else {
+        "png"
+    };
+    let path = std::env::temp_dir().join(format!("ingot-edit-icon-preview.{}", ext));
+    if std::fs::write(&path, bytes).is_ok() {
+        image.set_from_file(Some(&path));
+    }
+}
+
+/// Edit an installed app in place: the create dialog's fields
+/// (name, URL, icon, close-to-tray, start at login) prefilled
+/// with the app's current values. The icon can be re-fetched
+/// from the site (the create flow's source) or replaced with
+/// a local image file; leaving it alone keeps the current
+/// icon. Saving goes through core::update_app, which applies
+/// create's validation and keeps the app's slug, profile, and
+/// data.
+fn show_edit_dialog(state: &Rc<State>, stack: &gtk4::Stack, slug: &str) {
+    let Some(app) = state.apps.borrow().iter().find(|a| a.slug == slug).cloned() else {
+        return;
+    };
+
+    let dialog = gtk4::Window::new();
+    dialog.set_transient_for(Some(&state.window));
+    dialog.set_modal(true);
+    dialog.set_title(Some(&format!("Edit {}", app.name)));
+    dialog.set_default_size(480, -1);
+
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    vbox.set_margin_start(20);
+    vbox.set_margin_end(20);
+    vbox.set_margin_top(20);
+    vbox.set_margin_bottom(20);
+
+    let name_label = gtk4::Label::new(Some("Name"));
+    name_label.set_halign(gtk4::Align::Start);
+    let name_entry = gtk4::Entry::new();
+    name_entry.set_text(&app.name);
+
+    let url_label = gtk4::Label::new(Some("Site URL"));
+    url_label.set_halign(gtk4::Align::Start);
+    let url_entry = gtk4::Entry::new();
+    url_entry.set_text(&app.start_url);
+
+    let icon_label = gtk4::Label::new(Some("Icon"));
+    icon_label.set_halign(gtk4::Align::Start);
+    let icon_image = gtk4::Image::new();
+    icon_image.set_pixel_size(64);
+    icon_image.set_valign(gtk4::Align::Start);
+    match &app.icon_file {
+        Some(path) => icon_image.set_from_file(Some(path)),
+        None => icon_image.set_icon_name(Some(&app.app_id)),
+    }
+    let fetch_icon_btn = gtk4::Button::with_label("Fetch icon from site");
+    fetch_icon_btn.set_halign(gtk4::Align::Start);
+    let choose_icon_btn = gtk4::Button::with_label("Choose image file…");
+    choose_icon_btn.set_halign(gtk4::Align::Start);
+    let icon_buttons = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    icon_buttons.append(&fetch_icon_btn);
+    icon_buttons.append(&choose_icon_btn);
+    let icon_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    icon_row.append(&icon_image);
+    icon_row.append(&icon_buttons);
+
+    let status = gtk4::Label::new(Some(""));
+    status.add_css_class("dim-label");
+    status.set_halign(gtk4::Align::Start);
+    status.set_wrap(true);
+
+    let tray_check =
+        gtk4::CheckButton::with_label("Close to tray (keep running when the window closes)");
+    tray_check.set_active(app.close_to_tray);
+    let autostart_check = gtk4::CheckButton::with_label("Start at login (hidden in the tray)");
+    autostart_check.set_active(app.autostart);
+
+    let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk4::Align::End);
+    buttons.set_margin_top(6);
+    let cancel_btn = gtk4::Button::with_label("Cancel");
+    let save_btn = gtk4::Button::with_label("Save Changes");
+    save_btn.add_css_class("suggested-action");
+    buttons.append(&cancel_btn);
+    buttons.append(&save_btn);
+
+    vbox.append(&name_label);
+    vbox.append(&name_entry);
+    vbox.append(&url_label);
+    vbox.append(&url_entry);
+    vbox.append(&icon_label);
+    vbox.append(&icon_row);
+    vbox.append(&status);
+    vbox.append(&tray_check);
+    vbox.append(&autostart_check);
+    vbox.append(&buttons);
+    dialog.set_child(Some(&vbox));
+
+    // Replacement icon chosen in this dialog; None on save
+    // keeps the app's current icon.
+    type PendingIcon = Rc<RefCell<Option<(Vec<u8>, core::IconKind)>>>;
+    let pending_icon: PendingIcon = Rc::new(RefCell::new(None));
+    let (tx, rx) = channel::<Result<Discovered, String>>();
+    let rx = Rc::new(RefCell::new(rx));
+
+    // Drain icon-fetch results on the main loop (same pattern
+    // as the create dialog's discovery).
+    {
+        let status = status.clone();
+        let icon_image = icon_image.clone();
+        let fetch_icon_btn = fetch_icon_btn.clone();
+        let pending_icon = pending_icon.clone();
+        let rx = rx.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            let pending = rx.borrow().try_recv();
+            match pending {
+                Ok(Ok(d)) => {
+                    fetch_icon_btn.set_sensitive(true);
+                    match &d.icon {
+                        Some(icon) => {
+                            preview_icon_bytes(&icon_image, &icon.0, &icon.1);
+                            *pending_icon.borrow_mut() = Some(icon.clone());
+                            status.set_text("Icon fetched from the site — Save to use it.");
+                        }
+                        None => {
+                            status.set_text(
+                                "The site offered no usable icon; the current icon stays.",
+                            );
+                        }
+                    }
+                    glib::ControlFlow::Continue
+                }
+                Ok(Err(e)) => {
+                    status.set_text(&format!("Could not fetch: {}", e));
+                    fetch_icon_btn.set_sensitive(true);
+                    glib::ControlFlow::Continue
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                // The dialog is gone; stop draining.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            }
+        });
+    }
+
+    {
+        let status = status.clone();
+        let url_entry = url_entry.clone();
+        let fetch_btn2 = fetch_icon_btn.clone();
+        let pending_icon = pending_icon.clone();
+        fetch_icon_btn.connect_clicked(move |_| {
+            let url = url_entry.text().to_string();
+            if url.trim().is_empty() {
+                status.set_text("Enter a URL first.");
+                return;
+            }
+            *pending_icon.borrow_mut() = None;
+            fetch_btn2.set_sensitive(false);
+            status.set_text("Fetching…");
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(core::discover(&url));
+            });
+        });
+    }
+    {
+        let dialog2 = dialog.clone();
+        let status = status.clone();
+        let icon_image = icon_image.clone();
+        let pending_icon = pending_icon.clone();
+        choose_icon_btn.connect_clicked(move |_| {
+            let picker = gtk4::FileDialog::new();
+            picker.set_title("Choose an icon image");
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some("Images"));
+            for pat in [
+                "*.png", "*.svg", "*.jpg", "*.jpeg", "*.webp", "*.ico", "*.gif",
+            ] {
+                filter.add_pattern(pat);
+            }
+            let filters = gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&filter);
+            picker.set_filters(Some(&filters));
+            picker.set_default_filter(Some(&filter));
+            let status = status.clone();
+            let icon_image = icon_image.clone();
+            let pending_icon = pending_icon.clone();
+            picker.open(Some(&dialog2), gio::Cancellable::NONE, move |result| {
+                let Ok(file) = result else {
+                    return;
+                };
+                let Some(path) = file.path() else {
+                    return;
+                };
+                match core::load_icon_file(&path) {
+                    Ok(icon) => {
+                        *pending_icon.borrow_mut() = Some(icon);
+                        icon_image.set_from_file(Some(&path));
+                        status.set_text("Icon chosen — Save to use it.");
+                    }
+                    Err(e) => status.set_text(&e),
+                }
+            });
+        });
+    }
+    {
+        let dialog2 = dialog.clone();
+        cancel_btn.connect_clicked(move |_| dialog2.close());
+    }
+    {
+        let st = state.clone();
+        let stack = stack.clone();
+        let dialog2 = dialog.clone();
+        let status = status.clone();
+        let name_entry = name_entry.clone();
+        let url_entry = url_entry.clone();
+        let pending_icon = pending_icon.clone();
+        let slug = app.slug.clone();
+        save_btn.connect_clicked(move |_| {
+            let spec = core::EditSpec {
+                name: name_entry.text().to_string(),
+                start_url: url_entry.text().to_string(),
+                icon: pending_icon.borrow().clone(),
+                close_to_tray: tray_check.is_active(),
+                autostart: autostart_check.is_active(),
+            };
+            match core::update_app(&slug, spec) {
+                Ok(updated) => {
+                    let name = updated.name.clone();
+                    dialog2.close();
+                    refresh_list(&st, &stack, Some(&slug));
+                    toast(&st, &format!("{} updated", name));
+                }
+                Err(e) => {
+                    status.set_text(&e);
+                    toast(&st, &format!("Save failed: {}", e));
+                }
+            }
+        });
+    }
+
+    dialog.present();
+    name_entry.grab_focus();
 }

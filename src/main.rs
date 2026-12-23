@@ -16,6 +16,7 @@
 //!   ingot launch <slug>        launch an installed web app
 //!   ingot set <slug> close_to_tray=true|false
 //!   ingot set <slug> autostart=true|false
+//!   ingot edit <slug> [--name N] [--url U] [--icon PATH]
 //!   ingot remove <slug> --yes  uninstall (deletes app data)
 //!   ingot --version
 
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
         },
         Some("remove") => cli_remove(&args[1..]),
         Some("set") => cli_set(&args[1..]),
+        Some("edit") => cli_edit(&args[1..]),
         Some(url) if looks_like_url(url) => ui::run(Some(url.to_string())),
         Some(other) => usage_error(&format!("unknown argument '{}'", other)),
     }
@@ -69,6 +71,10 @@ fn print_usage() {
          \x20 ingot list                 list installed web apps\n\
          \x20 ingot launch <slug>        launch an installed web app\n\
          \x20 ingot set <slug> k=v       close_to_tray / autostart, true|false\n\
+         \x20 ingot edit <slug> [flags]  edit an installed app in place\n\
+         \x20     --name NAME            new name\n\
+         \x20     --url URL              new start URL\n\
+         \x20     --icon PATH            new icon image (png, svg, jpg, ...)\n\
          \x20 ingot remove <slug> --yes  uninstall (deletes app data)\n\
          \x20 ingot --version"
     );
@@ -182,6 +188,73 @@ fn cli_remove(args: &[String]) -> ExitCode {
             "remove deletes the app's local data; pass --yes to confirm (or use the GUI)",
         ),
         Some(slug) => run_result(core::remove_app(slug)),
+    }
+}
+
+fn cli_edit(args: &[String]) -> ExitCode {
+    let mut slug: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut icon_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" | "--url" | "--icon" => {
+                let flag = args[i].clone();
+                i += 1;
+                match args.get(i) {
+                    Some(v) => match flag.as_str() {
+                        "--name" => name = Some(v.clone()),
+                        "--url" => url = Some(v.clone()),
+                        _ => icon_path = Some(v.clone()),
+                    },
+                    None => return usage_error(&format!("{} needs a value", flag)),
+                }
+            }
+            other if !other.starts_with("--") && slug.is_none() => slug = Some(other.to_string()),
+            other => return usage_error(&format!("unknown edit argument '{}'", other)),
+        }
+        i += 1;
+    }
+    let Some(slug) = slug else {
+        return usage_error("edit needs a slug (see `ingot list`)");
+    };
+    if name.is_none() && url.is_none() && icon_path.is_none() {
+        return usage_error("edit needs at least one of --name, --url, --icon");
+    }
+    let app = match core::get_app(&slug) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("ingot: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let icon = match &icon_path {
+        Some(p) => match core::load_icon_file(std::path::Path::new(p)) {
+            Ok(icon) => Some(icon),
+            Err(e) => {
+                eprintln!("ingot: {}", e);
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let spec = core::EditSpec {
+        name: name.unwrap_or(app.name.clone()),
+        start_url: url.unwrap_or(app.start_url.clone()),
+        icon,
+        close_to_tray: app.close_to_tray,
+        autostart: app.autostart,
+    };
+    match core::update_app(&slug, spec) {
+        Ok(app) => {
+            println!("Updated {} ({}) -> {}", app.name, app.app_id, app.start_url);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("ingot: {}", e);
+            ExitCode::FAILURE
+        }
     }
 }
 

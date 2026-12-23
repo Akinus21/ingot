@@ -151,7 +151,7 @@ pub fn list_apps() -> Vec<WebApp> {
             }
         }
     }
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.sort_by_key(|a| a.name.to_lowercase());
     apps
 }
 
@@ -272,6 +272,9 @@ pub fn pick_icon(candidates: &[IconCandidate]) -> Option<&IconCandidate> {
     ranked.into_iter().next()
 }
 
+// final_url and theme_color are part of the discovery
+// result even though the current UI does not display them.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Discovered {
     /// The page URL after redirects — what the user typed, landed.
@@ -546,32 +549,7 @@ pub fn create_app(spec: CreateSpec) -> Result<WebApp, String> {
     std::fs::create_dir_all(&profile).map_err(|e| format!("cannot create profile: {}", e))?;
 
     // Icon into the profile.
-    let (icon_field, raster) = match &spec.icon {
-        Some((bytes, IconKind::Svg)) => {
-            std::fs::write(profile.join("icon.svg"), bytes)
-                .map_err(|e| format!("cannot write icon.svg: {}", e))?;
-            (Some("icon.svg".to_string()), None)
-        }
-        Some((bytes, _)) => {
-            let img = decode_icon(bytes)?;
-            write_png(&img, &profile.join("icon.png"))?;
-            (Some("icon.png".to_string()), Some(img))
-        }
-        None => {
-            let img = placeholder_icon(&spec.name);
-            write_png(&img, &profile.join("icon.png"))?;
-            (Some("icon.png".to_string()), Some(img))
-        }
-    };
-
-    if let Some(img) = &raster {
-        // Tray copy at ~128px and the hicolor set.
-        let tray = resize_to(img, 128);
-        write_png(&tray, &profile.join("tray-icon.png"))?;
-        install_hicolor_png(img, &app_id)?;
-    } else {
-        install_hicolor_svg(&profile.join("icon.svg"), &app_id)?;
-    }
+    let icon_field = write_icon_files(&profile, &app_id, &spec.name, spec.icon.as_ref())?;
 
     let cfg = AppConfig {
         schema: 1,
@@ -590,6 +568,96 @@ pub fn create_app(spec: CreateSpec) -> Result<WebApp, String> {
     validate_desktop(&applications_dir().join(format!("{}.desktop", app_id)));
 
     get_app(&slug)
+}
+
+/// Write an icon into a profile and the hicolor theme,
+/// exactly as create does: an SVG stays an SVG; anything else
+/// is decoded, stored as icon.png, and gets a tray copy and
+/// the hicolor PNG set. `None` generates the placeholder.
+/// Returns the app.toml icon field. Callers replacing an
+/// existing icon clear the old files first (see
+/// clear_icon_files and remove_hicolor_icons) so a format
+/// change never leaves a stale file behind.
+fn write_icon_files(
+    profile: &std::path::Path,
+    app_id: &str,
+    name: &str,
+    icon: Option<&(Vec<u8>, IconKind)>,
+) -> Result<Option<String>, String> {
+    let (icon_field, raster) = match icon {
+        Some((bytes, IconKind::Svg)) => {
+            std::fs::write(profile.join("icon.svg"), bytes)
+                .map_err(|e| format!("cannot write icon.svg: {}", e))?;
+            (Some("icon.svg".to_string()), None)
+        }
+        Some((bytes, _)) => {
+            let img = decode_icon(bytes)?;
+            write_png(&img, &profile.join("icon.png"))?;
+            (Some("icon.png".to_string()), Some(img))
+        }
+        None => {
+            let img = placeholder_icon(name);
+            write_png(&img, &profile.join("icon.png"))?;
+            (Some("icon.png".to_string()), Some(img))
+        }
+    };
+
+    if let Some(img) = &raster {
+        // Tray copy at ~128px and the hicolor set.
+        let tray = resize_to(img, 128);
+        write_png(&tray, &profile.join("tray-icon.png"))?;
+        install_hicolor_png(img, app_id)?;
+    } else {
+        install_hicolor_svg(&profile.join("icon.svg"), app_id)?;
+    }
+    Ok(icon_field)
+}
+
+/// Remove an app's icon files from its profile (icon + tray
+/// copy), before a replacement icon is written.
+fn clear_icon_files(profile: &std::path::Path) {
+    for f in ["icon.png", "icon.svg", "tray-icon.png"] {
+        let _ = std::fs::remove_file(profile.join(f));
+    }
+}
+
+/// Remove an app's icons from the hicolor theme (every size
+/// directory, png and svg).
+fn remove_hicolor_icons(app_id: &str) {
+    if let Ok(sizes) = std::fs::read_dir(icons_root()) {
+        for size_dir in sizes.flatten() {
+            let apps = size_dir.path().join("apps");
+            let _ = std::fs::remove_file(apps.join(format!("{}.png", app_id)));
+            let _ = std::fs::remove_file(apps.join(format!("{}.svg", app_id)));
+        }
+    }
+}
+
+/// The icon kind for a user-picked image file: SVG by
+/// extension, raster otherwise (validated by decoding when
+/// the icon is loaded or written).
+pub fn icon_kind_for_path(path: &std::path::Path) -> IconKind {
+    match path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .as_deref()
+    {
+        Some("svg") => IconKind::Svg,
+        _ => IconKind::Other,
+    }
+}
+
+/// Read a user-picked icon image file for an edit: bytes plus
+/// kind, with raster images validated by decoding (the same
+/// check create applies to a downloaded icon).
+pub fn load_icon_file(path: &std::path::Path) -> Result<(Vec<u8>, IconKind), String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    let kind = icon_kind_for_path(path);
+    if kind != IconKind::Svg {
+        decode_icon(&bytes)?;
+    }
+    Ok((bytes, kind))
 }
 
 fn decode_icon(bytes: &[u8]) -> Result<image::DynamicImage, String> {
@@ -614,9 +682,7 @@ fn install_hicolor_png(img: &image::DynamicImage, app_id: &str) -> Result<(), St
         .into_iter()
         .filter(|s| *s <= native)
         .collect();
-    if sizes.is_empty() {
-        sizes.push(native);
-    } else if !sizes.contains(&native) && native >= 32 {
+    if sizes.is_empty() || (!sizes.contains(&native) && native >= 32) {
         sizes.push(native);
     }
     for size in sizes {
@@ -758,6 +824,72 @@ pub fn set_flag(slug: &str, flag: &str, value: bool) -> Result<WebApp, String> {
                 .map_err(|e| format!("cannot remove autostart entry: {}", e))?;
         }
     }
+    get_app(slug)
+}
+
+pub struct EditSpec {
+    pub name: String,
+    pub start_url: String,
+    /// Replacement icon (bytes + kind, as in CreateSpec);
+    /// None keeps the app's current icon untouched.
+    pub icon: Option<(Vec<u8>, IconKind)>,
+    pub close_to_tray: bool,
+    pub autostart: bool,
+}
+
+/// Edit an installed app in place: every field the create
+/// flow sets (name, start URL, icon, close-to-tray, start at
+/// login) can change. The slug — and with it the app id, the
+/// profile directory, and all of the app's local data — never
+/// changes, so a new name or URL takes effect in the existing
+/// profile and launchers without a reinstall. Validation
+/// matches create: the name must be non-empty and the URL
+/// must parse with a host (the same check discovery applies
+/// to its input), and a replacement raster icon must decode.
+/// Everything is validated before anything on disk changes.
+pub fn update_app(slug: &str, spec: EditSpec) -> Result<WebApp, String> {
+    let app = get_app(slug)?;
+    let profile = app.profile_dir.clone();
+
+    let name = spec.name.trim().to_string();
+    if name.is_empty() {
+        return Err("the name cannot be empty".to_string());
+    }
+    let start_url = normalize_input_url(&spec.start_url)?;
+    if let Some((bytes, kind)) = &spec.icon {
+        if *kind != IconKind::Svg {
+            // Validate now; the write below decodes again.
+            decode_icon(bytes)?;
+        }
+    }
+
+    let mut cfg = AppConfig::load(&profile)?;
+    cfg.name = name;
+    cfg.start_url = start_url;
+    cfg.close_to_tray = spec.close_to_tray;
+    cfg.autostart = spec.autostart;
+
+    if let Some(icon) = &spec.icon {
+        clear_icon_files(&profile);
+        remove_hicolor_icons(&app.app_id);
+        cfg.icon = write_icon_files(&profile, &app.app_id, &cfg.name, Some(icon))?;
+        refresh_icon_cache();
+    }
+    cfg.save(&profile)?;
+
+    // The launchers carry the name and the URL, so both are
+    // rewritten; the autostart entry follows the flag, the
+    // same rule set_flag applies.
+    write_launcher(slug, &cfg, false)?;
+    let auto_path = autostart_dir().join(format!("{}.desktop", app.app_id));
+    if cfg.autostart {
+        write_launcher(slug, &cfg, true)?;
+    } else if auto_path.exists() {
+        std::fs::remove_file(&auto_path)
+            .map_err(|e| format!("cannot remove autostart entry: {}", e))?;
+    }
+    validate_desktop(&applications_dir().join(format!("{}.desktop", app.app_id)));
+
     get_app(slug)
 }
 
@@ -969,10 +1101,7 @@ fn install_self_icons() -> Result<(), String> {
         ingot_icon(size)
             .write_to(&mut bytes, image::ImageFormat::Png)
             .map_err(|e| format!("cannot encode icon: {}", e))?;
-        write_if_changed(
-            &dir.join(format!("{}.png", INGOT_APP_ID)),
-            bytes.get_ref(),
-        )?;
+        write_if_changed(&dir.join(format!("{}.png", INGOT_APP_ID)), bytes.get_ref())?;
     }
     Ok(())
 }
@@ -1020,13 +1149,11 @@ fn self_launcher_update(existing: Option<&str>, exec_arg: &str) -> Option<String
 /// Homebrew prefix). Idempotent; see self_launcher_update for
 /// the no-stomp rules.
 pub fn ensure_self_launcher() -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("cannot locate own binary: {}", e))?;
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate own binary: {}", e))?;
     let exec_arg = exec_quote(&exe.to_string_lossy());
     install_self_icons()?;
     let dir = applications_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
     let path = dir.join(format!("{}.desktop", INGOT_APP_ID));
     let existing = std::fs::read_to_string(&path).ok();
     if let Some(text) = self_launcher_update(existing.as_deref(), &exec_arg) {
@@ -1053,22 +1180,7 @@ pub fn remove_app(slug: &str) -> Result<(), String> {
     let auto = autostart_dir().join(format!("{}.desktop", app.app_id));
     let _ = std::fs::remove_file(&auto);
     // Hicolor icons at every size this app may have installed.
-    if let Ok(sizes) = std::fs::read_dir(icons_root()) {
-        for size_dir in sizes.flatten() {
-            let _ = std::fs::remove_file(
-                size_dir
-                    .path()
-                    .join("apps")
-                    .join(format!("{}.png", app.app_id)),
-            );
-            let _ = std::fs::remove_file(
-                size_dir
-                    .path()
-                    .join("apps")
-                    .join(format!("{}.svg", app.app_id)),
-            );
-        }
-    }
+    remove_hicolor_icons(&app.app_id);
     refresh_icon_cache();
     std::fs::remove_dir_all(&app.profile_dir)
         .map_err(|e| format!("cannot remove profile: {}", e))?;
@@ -1180,8 +1292,9 @@ mod tests {
         assert!(updated.contains("Exec=/new/bin/ingot.bin"));
         assert!(updated.contains("Name=My Ingot"));
         // Foreign file with no Exec line: never stomp it.
-        assert!(self_launcher_update(Some("[Desktop Entry]\nName=X\n"), "/opt/bin/ingot.bin")
-            .is_none());
+        assert!(
+            self_launcher_update(Some("[Desktop Entry]\nName=X\n"), "/opt/bin/ingot.bin").is_none()
+        );
     }
 
     #[test]
@@ -1270,6 +1383,196 @@ mod tests {
         assert!(text.contains("StartupWMClass=org.blueak.iron.webapp.excalidraw"));
         let auto = desktop_entry("excalidraw", &cfg, true);
         assert!(auto.contains("--app-hidden"));
+    }
+
+    /// Filesystem tests point XDG_DATA_HOME / XDG_CONFIG_HOME
+    /// at a temp dir; the env is process-global, so they hold
+    /// this lock for their whole run.
+    static FS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct TempHome {
+        root: PathBuf,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl TempHome {
+        fn new(tag: &str) -> TempHome {
+            let guard = FS_LOCK.lock().unwrap();
+            let root =
+                std::env::temp_dir().join(format!("ingot-test-{}-{}", tag, std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("data")).unwrap();
+            std::fs::create_dir_all(root.join("config")).unwrap();
+            std::env::set_var("XDG_DATA_HOME", root.join("data"));
+            std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+            TempHome {
+                root,
+                _guard: guard,
+            }
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            std::env::remove_var("XDG_DATA_HOME");
+            std::env::remove_var("XDG_CONFIG_HOME");
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn png_bytes() -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        placeholder_icon("Test")
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn update_app_edits_every_field_and_swaps_icon() {
+        let home = TempHome::new("update");
+        let created = create_app(CreateSpec {
+            name: "Before".into(),
+            start_url: "https://example.com/".into(),
+            icon: Some((png_bytes(), IconKind::Other)),
+            close_to_tray: false,
+            autostart: false,
+        })
+        .unwrap();
+        assert_eq!(created.slug, "before");
+        let profile = created.profile_dir.clone();
+        assert!(profile.join("icon.png").exists());
+        assert!(profile.join("tray-icon.png").exists());
+        let hicolor_png = icons_root()
+            .join("512x512")
+            .join("apps")
+            .join(format!("{}.png", created.app_id));
+        assert!(hicolor_png.exists());
+
+        // Edit everything at once, swapping the raster icon
+        // for an SVG.
+        let svg: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\"><rect width=\"64\" height=\"64\" fill=\"#A8E000\"/></svg>";
+        let updated = update_app(
+            "before",
+            EditSpec {
+                name: "After Name".into(),
+                start_url: "example.org/some/page".into(),
+                icon: Some((svg.to_vec(), IconKind::Svg)),
+                close_to_tray: true,
+                autostart: true,
+            },
+        )
+        .unwrap();
+        // Identity is stable: same slug, app id, and profile.
+        assert_eq!(updated.slug, "before");
+        assert_eq!(updated.app_id, created.app_id);
+        assert_eq!(updated.profile_dir, profile);
+        assert_eq!(updated.name, "After Name");
+        assert_eq!(updated.start_url, "https://example.org/some/page");
+        assert!(updated.close_to_tray);
+        assert!(updated.autostart);
+
+        // The change is what is actually stored.
+        let cfg = AppConfig::load(&profile).unwrap();
+        assert_eq!(cfg.name, "After Name");
+        assert_eq!(cfg.start_url, "https://example.org/some/page");
+        assert_eq!(cfg.icon.as_deref(), Some("icon.svg"));
+
+        // Icon swap: new file in, old files (profile png, tray
+        // copy, hicolor pngs) gone; hicolor svg installed.
+        assert!(profile.join("icon.svg").exists());
+        assert!(!profile.join("icon.png").exists());
+        assert!(!profile.join("tray-icon.png").exists());
+        assert!(!hicolor_png.exists());
+        assert!(icons_root()
+            .join("scalable")
+            .join("apps")
+            .join(format!("{}.svg", created.app_id))
+            .exists());
+
+        // Launchers carry the new name and URL; the autostart
+        // entry now exists.
+        let launcher =
+            std::fs::read_to_string(applications_dir().join(format!("{}.desktop", created.app_id)))
+                .unwrap();
+        assert!(launcher.contains("Name=After Name"));
+        assert!(launcher.contains("https://example.org/some/page"));
+        assert!(autostart_dir()
+            .join(format!("{}.desktop", created.app_id))
+            .exists());
+
+        // An edit that keeps the icon leaves it in place, and
+        // turning autostart off removes its entry.
+        let kept = update_app(
+            "before",
+            EditSpec {
+                name: "After Name".into(),
+                start_url: "https://example.org/some/page".into(),
+                icon: None,
+                close_to_tray: true,
+                autostart: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(kept.icon_file, Some(profile.join("icon.svg")));
+        assert!(!autostart_dir()
+            .join(format!("{}.desktop", created.app_id))
+            .exists());
+        drop(home);
+    }
+
+    #[test]
+    fn update_app_rejects_what_create_would_reject() {
+        let _home = TempHome::new("update-invalid");
+        create_app(CreateSpec {
+            name: "Stable".into(),
+            start_url: "https://example.com/".into(),
+            icon: None,
+            close_to_tray: false,
+            autostart: false,
+        })
+        .unwrap();
+        fn base_edit() -> EditSpec {
+            EditSpec {
+                name: "Stable".into(),
+                start_url: "https://example.com/".into(),
+                icon: None,
+                close_to_tray: false,
+                autostart: false,
+            }
+        }
+        // Empty name.
+        assert!(update_app(
+            "stable",
+            EditSpec {
+                name: "   ".into(),
+                ..base_edit()
+            },
+        )
+        .is_err());
+        // URL with no host.
+        assert!(update_app(
+            "stable",
+            EditSpec {
+                start_url: "https://".into(),
+                ..base_edit()
+            },
+        )
+        .is_err());
+        // Undecodable replacement icon.
+        assert!(update_app(
+            "stable",
+            EditSpec {
+                icon: Some((b"not an image".to_vec(), IconKind::Other)),
+                ..base_edit()
+            },
+        )
+        .is_err());
+        // None of the rejected edits touched the stored app.
+        let cfg = AppConfig::load(&profiles_root().join("stable")).unwrap();
+        assert_eq!(cfg.name, "Stable");
+        assert_eq!(cfg.start_url, "https://example.com/");
+        assert_eq!(cfg.icon.as_deref(), Some("icon.png"));
     }
 
     #[test]
