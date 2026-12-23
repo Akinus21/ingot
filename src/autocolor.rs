@@ -15,21 +15,32 @@
 //!   builtin / community_palette / custom_palette key),
 //!   sanitized the way akspraypaint sanitizes it (spaces to
 //!   underscores); it names the per-theme storage folder.
-//! - Raster icons are recolored with akspraypaint's OKLCH
-//!   anchor transfer: the icon's dominant colors are
-//!   extracted with quantette k-means, each cluster is
+//! - Raster icons are recolored with AKSprayPaint
+//!   v0.0.140's recolor method (recolor::recolor_wallpaper's
+//!   quantette fallback path): the icon's dominant colors
+//!   are extracted with quantette k-means, each cluster is
 //!   mapped to a theme color (low-chroma clusters by
-//!   lightness, chromatic ones by hue), and every pixel is
-//!   transferred through the inverse-power weighted anchor
-//!   blend in OKLab a/b space (SHARPNESS 8, saturation
-//!   boost 1.5, max chroma 0.4). This is akspraypaint's
-//!   fallback_mappings + transfer_pixel, unchanged.
-//!   (akspraypaint's own icon mode ships only the SVG path
-//!   below, and its raster path tries the external matugen
-//!   tool first; Ingot uses the deterministic quantette
-//!   fallback, which is the path taken whenever matugen is
-//!   absent, and adds alpha preservation, which the RGB-only
-//!   original does not need.)
+//!   lightness, chromatic ones by hue), and every pixel
+//!   goes through v0.0.140's RELATIVE delta transfer —
+//!   source lightness carried through exactly, hue rotated
+//!   by the anchors' weighted mean hue delta, chroma scaled
+//!   by the weighted anchor chroma ratios, gamut-clamped by
+//!   chroma reduction. (Versions before 0.0.140 used an
+//!   absolute mapping that reassigned lightness from the
+//!   target palette and posterized gradients; do not
+//!   re-port from them.) Ingot uses the deterministic
+//!   quantette fallback rather than the matugen extraction
+//!   recolor_wallpaper tries first, and adds alpha
+//!   preservation, which the RGB-only original does not
+//!   need.
+//! - NEVER recolor a recolor: SprayPaint marks its own
+//!   outputs with a `-spraypaint` filename suffix and never
+//!   feeds them back in (its guard for that was once broken
+//!   and outputs degraded over ~20 generations). Ingot's
+//!   equivalent rule is structural: recolors are always
+//!   made from the stored original in `originals/`, never
+//!   from the currently installed icon when that icon is
+//!   one of our own recolors (detected by hash in apply()).
 //! - SVG icons are recolored with akspraypaint's SVG
 //!   method: every fill/stroke/stop-color hex is mapped to
 //!   the nearest theme slot in OKLCH and rewritten.
@@ -262,19 +273,31 @@ fn extract_toml_string(content: &str, key: &str) -> Option<String> {
 
 /// The current Noctalia theme name, resolved and sanitized
 /// the way akspraypaint does it (source → the key holding
-/// the theme name; spaces become underscores).
+/// the theme name; spaces become underscores), with the
+/// source vocabulary corrected for Noctalia v5 (see below).
 pub fn current_theme_name() -> Result<String, String> {
     let path = noctalia_state_settings();
     let content = std::fs::read_to_string(&path)
         .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    let source = extract_toml_string(&content, "source").unwrap_or_else(|| "custom".to_string());
+    Ok(theme_name_from_settings(&content))
+}
+
+fn theme_name_from_settings(content: &str) -> String {
+    let source = extract_toml_string(content, "source").unwrap_or_else(|| "custom".to_string());
+    // Noctalia v5 writes source as "builtin" / "community" /
+    // "custom" / "wallpaper" (verified against the live
+    // settings.toml and `noctalia msg color-scheme-get`).
+    // akspraypaint's match arms expect "community_palette",
+    // which v5 never writes, so its name resolution falls
+    // through to custom_palette for community themes; the
+    // arms here cover both vocabularies.
     let theme_name = match source.as_str() {
-        "builtin" => extract_toml_string(&content, "builtin"),
-        "community_palette" => extract_toml_string(&content, "community_palette"),
-        _ => extract_toml_string(&content, "custom_palette"),
+        "builtin" => extract_toml_string(content, "builtin"),
+        "community" | "community_palette" => extract_toml_string(content, "community_palette"),
+        _ => extract_toml_string(content, "custom_palette"),
     }
     .unwrap_or_else(|| "Custom".to_string());
-    Ok(theme_name.split_whitespace().collect::<Vec<_>>().join("_"))
+    theme_name.split_whitespace().collect::<Vec<_>>().join("_")
 }
 
 // ---------------------------------------------------------------------------
@@ -359,9 +382,21 @@ mod raster {
     use image::{Rgb, RgbImage};
     use palette::{FromColor, IntoColor, OklabHue, Oklch, Srgb};
 
-    pub const SHARPNESS: f32 = 8.0;
+    /// How sharply the hue/chroma delta field follows the
+    /// nearest anchor. Kept low (2.0) so the field varies
+    /// smoothly across color space and gradients stay
+    /// gradients. (AKSprayPaint v0.0.140 transfer constants;
+    /// the pre-0.0.140 absolute mapping used 8.0 against
+    /// absolute targets and posterized smooth ramps.)
+    pub const DELTA_SHARPNESS: f32 = 2.0;
     pub const EPSILON: f32 = 1e-6;
-    pub const SATURATION_BOOST: f32 = 1.5;
+    /// Chroma floor for per-anchor chroma ratios, so a
+    /// near-neutral source anchor paired with a chromatic
+    /// target (or the reverse) cannot produce an explosive
+    /// or vanishing ratio.
+    pub const CHROMA_FLOOR: f32 = 0.02;
+    pub const MIN_CHROMA_SCALE: f32 = 0.2;
+    pub const MAX_CHROMA_SCALE: f32 = 3.0;
     pub const MAX_CHROMA: f32 = 0.4;
 
     pub fn rgb_to_oklch(p: &Rgb<u8>) -> Oklch<f32> {
@@ -416,6 +451,61 @@ mod raster {
         let (ba, bb) = hue_to_ab(b.chroma, b.hue);
         let dl = a.l - b.l;
         ((dl * dl) + (aa - ba).powi(2) + (ab - bb).powi(2)).sqrt()
+    }
+
+    /// Signed smallest rotation from hue `from` to hue `to`,
+    /// in degrees, in (-180, 180].
+    fn signed_hue_delta_deg(from: OklabHue<f32>, to: OklabHue<f32>) -> f32 {
+        let d = (to.into_positive_degrees() - from.into_positive_degrees()) % 360.0;
+        if d > 180.0 {
+            d - 360.0
+        } else if d < -180.0 {
+            d + 360.0
+        } else {
+            d
+        }
+    }
+
+    /// Oklch -> linear sRGB with the standard Oklab matrices,
+    /// WITHOUT any clamping. (palette 0.7 silently clamps
+    /// negative linear channels in its Oklab -> LinSrgb
+    /// conversion, so a gamut test built on it reports false
+    /// passes; the matrix constants are the canonical ones,
+    /// as in AKSprayPaint v0.0.140.)
+    fn oklch_to_lin_srgb(c: &Oklch<f32>) -> (f32, f32, f32) {
+        let (a, b) = hue_to_ab(c.chroma, c.hue);
+        let l_ = c.l + 0.396_337_78 * a + 0.215_803_76 * b;
+        let m_ = c.l - 0.105_561_35 * a - 0.063_854_17 * b;
+        let s_ = c.l - 0.089_484_18 * a - 1.291_485_5 * b;
+        let (l, m, s) = (l_ * l_ * l_, m_ * m_ * m_, s_ * s_ * s_);
+        (
+            4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_93 * s,
+            -1.268_438 * l + 2.609_757_4 * m - 0.341_319_4 * s,
+            -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s,
+        )
+    }
+
+    fn in_srgb_gamut(c: &Oklch<f32>) -> bool {
+        let (r, g, b) = oklch_to_lin_srgb(c);
+        [r, g, b].iter().all(|&v| (0.0..=1.0).contains(&v))
+    }
+
+    /// Reduce chroma until the color fits the sRGB gamut,
+    /// keeping lightness and hue exact.
+    fn gamut_clamp(c: Oklch<f32>) -> Oklch<f32> {
+        if in_srgb_gamut(&c) {
+            return c;
+        }
+        let (mut lo, mut hi) = (0.0f32, c.chroma);
+        for _ in 0..16 {
+            let mid = (lo + hi) / 2.0;
+            if in_srgb_gamut(&Oklch { chroma: mid, ..c }) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Oklch { chroma: lo, ..c }
     }
 
     /// Extract dominant colors using quantette k-means,
@@ -516,42 +606,54 @@ mod raster {
             .collect()
     }
 
-    /// akspraypaint's transfer_pixel: inverse-power weighted
-    /// blend in OKLab a/b space, lightness carried by ratio.
+    /// AKSprayPaint v0.0.140's transfer_pixel: a RELATIVE
+    /// (delta) transfer, not an absolute reassignment.
+    /// Lightness is carried through untouched (out.l ==
+    /// orig.l); hue is rotated by the circular weighted mean
+    /// of the anchors' signed hue deltas; chroma is scaled
+    /// by the weighted geometric mean of the anchors' chroma
+    /// ratios. The result is gamut-clamped by reducing
+    /// chroma, never by clipping RGB channels. (The
+    /// pre-0.0.140 absolute mapping reassigned lightness from
+    /// the target anchors and posterized gradients; this
+    /// delta form is the fix.)
     pub fn transfer_pixel(orig: Oklch<f32>, mappings: &[(Oklch<f32>, Oklch<f32>)]) -> Rgb<u8> {
         let mut total_w = 0.0f32;
-        let mut out_l = 0.0f32;
-        let mut out_a = 0.0f32;
-        let mut out_b = 0.0f32;
+        let mut hue_x = 0.0f32;
+        let mut hue_y = 0.0f32;
+        let mut log_chroma_scale = 0.0f32;
 
         for (src, tgt) in mappings {
             let dist = oklch_dist(&orig, src).max(EPSILON);
-            let w = 1.0 / dist.powf(SHARPNESS);
-
-            let l_ratio = if src.l > 0.01 {
-                (orig.l / src.l).clamp(0.5, 2.0)
-            } else {
-                1.0
-            };
-            let mapped_l = (tgt.l * l_ratio).clamp(0.0, 1.0);
-
-            let boosted_chroma = tgt.chroma * SATURATION_BOOST;
-            let (ta, tb) = hue_to_ab(boosted_chroma.min(MAX_CHROMA), tgt.hue);
-            out_l += w * mapped_l;
-            out_a += w * ta;
-            out_b += w * tb;
+            let w = 1.0 / dist.powf(DELTA_SHARPNESS);
             total_w += w;
+
+            let dh = signed_hue_delta_deg(src.hue, tgt.hue).to_radians();
+            hue_x += w * dh.cos();
+            hue_y += w * dh.sin();
+
+            let ratio = ((tgt.chroma + CHROMA_FLOOR) / (src.chroma + CHROMA_FLOOR))
+                .clamp(MIN_CHROMA_SCALE, MAX_CHROMA_SCALE);
+            log_chroma_scale += w * ratio.ln();
         }
 
-        let final_l = (out_l / total_w).clamp(0.0, 1.0);
-        let a = out_a / total_w;
-        let b = out_b / total_w;
-        let final_chroma = (a * a + b * b).sqrt().clamp(0.0, MAX_CHROMA);
-        oklch_to_rgb(&Oklch {
-            l: final_l,
-            chroma: final_chroma,
-            hue: OklabHue::from_degrees(b.atan2(a).to_degrees()),
-        })
+        if total_w <= 0.0 {
+            return oklch_to_rgb(&orig);
+        }
+
+        let hue_shift_deg = if hue_x * hue_x + hue_y * hue_y > EPSILON {
+            hue_y.atan2(hue_x).to_degrees()
+        } else {
+            0.0
+        };
+        let chroma_scale = (log_chroma_scale / total_w).exp();
+
+        let out = Oklch {
+            l: orig.l,
+            chroma: (orig.chroma * chroma_scale).min(MAX_CHROMA),
+            hue: OklabHue::from_degrees(orig.hue.into_positive_degrees() + hue_shift_deg),
+        };
+        oklch_to_rgb(&gamut_clamp(out))
     }
 }
 
@@ -1272,6 +1374,23 @@ mod tests {
     }
 
     #[test]
+    fn theme_name_resolution_v5_sources() {
+        // The [theme] table as Noctalia v5 actually writes it.
+        let settings = |source: &str| {
+            format!(
+                "[theme]\nbuiltin = \"Rosé Pine\"\ncommunity_palette = \"Cream Autumn\"\ncustom_palette = \"Purple Haze\"\nsource = \"{}\"\n",
+                source
+            )
+        };
+        assert_eq!(
+            theme_name_from_settings(&settings("community")),
+            "Cream_Autumn"
+        );
+        assert_eq!(theme_name_from_settings(&settings("custom")), "Purple_Haze");
+        assert_eq!(theme_name_from_settings(&settings("builtin")), "Rosé_Pine");
+    }
+
+    #[test]
     fn toml_string_extract() {
         let content = "source = \"custom_palette\"\ncustom_palette = \"Purple Haze\"\n";
         assert_eq!(
@@ -1322,5 +1441,32 @@ mod tests {
         let p = decoded.get_pixel(8, 8);
         assert_eq!(p[3], 255);
         assert_ne!([p[0], p[1], p[2]], [40, 80, 200], "pixel must change");
+    }
+
+    #[test]
+    fn raster_transfer_preserves_lightness() {
+        // The v0.0.140 delta transfer's defining property:
+        // a pixel's OKLCH lightness is carried through
+        // exactly (up to sRGB quantization), never reassigned
+        // from the target palette — the pre-0.0.140 absolute
+        // mapping destroyed brightness this way.
+        let theme = theme();
+        let mut img = image::RgbImage::new(8, 8);
+        for (x, _, p) in img.enumerate_pixels_mut() {
+            let v = (30 + x * 30) as u8;
+            *p = image::Rgb([v / 3, v / 2, v]);
+        }
+        let mappings = raster::fallback_mappings(&img, &theme);
+        for (_, _, p) in img.enumerate_pixels() {
+            let orig = raster::rgb_to_oklch(p);
+            let out = raster::transfer_pixel(orig, &mappings);
+            let back = raster::rgb_to_oklch(&out);
+            assert!(
+                (back.l - orig.l).abs() < 0.02,
+                "lightness must survive: {} -> {}",
+                orig.l,
+                back.l
+            );
+        }
     }
 }
