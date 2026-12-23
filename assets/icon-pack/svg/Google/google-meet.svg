@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="36%" r="82%">
+      <stop offset="0%" stop-color="#2B1645"/>
+      <stop offset="48%" stop-color="#170C26"/>
+      <stop offset="100%" stop-color="#0C070D"/>
+    </radialGradient>
+  </defs>
+  <rect x="10" y="10" width="492" height="492" rx="110" fill="url(#bg)"/>
+  <rect x="10" y="10" width="492" height="492" rx="110" fill="none" stroke="#6B3FA0" stroke-opacity="0.45" stroke-width="3"/>
+  <g transform="translate(256 256) scale(1.2637) translate(-256.00 -256.00)"><g transform="translate(110,110) scale(12.1667)" fill="#A8E000"><path d="M5.53 2.13 0 7.75h5.53zm.398 0v5.62h7.608v3.65l5.47-4.45c-.014-1.22.031-2.25-.025-3.46-.148-1.09-1.287-1.47-2.236-1.36zM23.1 4.32c-.802.295-1.358.995-2.047 1.49-2.506 2.05-4.982 4.12-7.468 6.19 3.025 2.59 6.04 5.18 9.065 7.76 1.218.671 1.428-.814 1.328-1.64v-13a.828.828 0 0 0-.877-.825zM.038 8.15v7.7h5.53v-7.7zm13.577 8.1H6.008v5.62c3.864-.006 7.737.011 11.58-.009 1.02-.07 1.618-1.12 1.468-2.07v-2.51l-5.47-4.68v3.65zm-13.577 0c.02 1.44-.041 2.88.033 4.31.162.948 1.158 1.43 2.047 1.31h3.464v-5.62z"/></g></g>
+</svg>

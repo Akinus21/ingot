@@ -203,15 +203,23 @@ jobs:
           DESKTOP_SHA256=$(sha256sum assets/com.akinus21.ingot.desktop | awk '{print $1}')
           ICON_SHA256=$(sha256sum assets/com.akinus21.ingot.svg | awk '{print $1}')
 
+          # The bundled Niello Icons pack ships as a release
+          # asset; the Homebrew formula stages it at install.
+          tar -czf niello-icons.tar.gz -C assets/icon-pack .
+          PACK_SHA256=$(sha256sum niello-icons.tar.gz | awk '{print $1}')
+
           gh release create "$NEW_TAG" "$BINARY" \
             assets/com.akinus21.ingot.desktop assets/com.akinus21.ingot.svg \
+            niello-icons.tar.gz \
             --title "$NEW_TAG" --notes "" \
             || gh release upload "$NEW_TAG" "$BINARY" \
-            assets/com.akinus21.ingot.desktop assets/com.akinus21.ingot.svg --clobber
+            assets/com.akinus21.ingot.desktop assets/com.akinus21.ingot.svg \
+            niello-icons.tar.gz --clobber
 
           echo "sha256=$SHA256" >> $GITHUB_OUTPUT
           echo "desktop_sha256=$DESKTOP_SHA256" >> $GITHUB_OUTPUT
           echo "icon_sha256=$ICON_SHA256" >> $GITHUB_OUTPUT
+          echo "pack_sha256=$PACK_SHA256" >> $GITHUB_OUTPUT
           echo "new_tag=$NEW_TAG" >> $GITHUB_OUTPUT
 
       - name: Update homebrew tap
@@ -243,6 +251,7 @@ jobs:
               -e "s|{{SHA256}}|${SHA256}|g" \
               -e "s|{{DESKTOP_SHA256}}|${{ steps.release.outputs.desktop_sha256 }}|g" \
               -e "s|{{ICON_SHA256}}|${{ steps.release.outputs.icon_sha256 }}|g" \
+              -e "s|{{PACK_SHA256}}|${{ steps.release.outputs.pack_sha256 }}|g" \
               "$GITHUB_WORKSPACE/.github/workflows/ingot_formula.tpl" > Formula/ingot.rb
 
           git add Formula/ingot.rb

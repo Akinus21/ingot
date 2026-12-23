@@ -555,8 +555,20 @@ pub fn create_app(spec: CreateSpec) -> Result<WebApp, String> {
     let profile = profiles_root().join(&slug);
     std::fs::create_dir_all(&profile).map_err(|e| format!("cannot create profile: {}", e))?;
 
+    // Auto color (src/autocolor.rs): when it is on, a new
+    // app's icon is captured as the app's original and the
+    // recolored variant is what gets installed.
+    let recolored;
+    let icon_ref = match &spec.icon {
+        Some(icon) if crate::autocolor::is_enabled() => {
+            recolored = crate::autocolor::capture_and_recolor(&slug, icon);
+            Some(&recolored)
+        }
+        other => other.as_ref(),
+    };
+
     // Icon into the profile.
-    let icon_field = write_icon_files(&profile, &app_id, &spec.name, spec.icon.as_ref())?;
+    let icon_field = write_icon_files(&profile, &app_id, &spec.name, icon_ref)?;
 
     let cfg = AppConfig {
         schema: 1,
@@ -884,7 +896,18 @@ pub fn update_app(slug: &str, spec: EditSpec) -> Result<WebApp, String> {
     cfg.autostart = spec.autostart;
     cfg.force_mobile = spec.force_mobile;
 
-    if let Some(icon) = &spec.icon {
+    // Auto color: when it is on, a replacement icon becomes
+    // the app's stored original and the recolored variant is
+    // what gets installed.
+    let recolored;
+    let icon = match &spec.icon {
+        Some(icon) if crate::autocolor::is_enabled() => {
+            recolored = crate::autocolor::capture_and_recolor(slug, icon);
+            Some(&recolored)
+        }
+        other => other.as_ref(),
+    };
+    if let Some(icon) = icon {
         clear_icon_files(&profile);
         remove_hicolor_icons(&app.app_id);
         cfg.icon = write_icon_files(&profile, &app.app_id, &cfg.name, Some(icon))?;
@@ -1023,6 +1046,39 @@ fn stop_host_process(app: &WebApp) -> Result<(), String> {
     }
 }
 
+/// Write a replacement icon into an app's profile and the
+/// hicolor theme (clearing the old files first, through the
+/// same writer create uses) and record it in app.toml. Does
+/// NOT refresh the GTK cache or restart the shell — callers
+/// decide (single installs do both; batch operations do them
+/// once at the end).
+fn swap_icon_files(app: &WebApp, icon: &(Vec<u8>, IconKind)) -> Result<(), String> {
+    let mut cfg = AppConfig::load(&app.profile_dir)?;
+    clear_icon_files(&app.profile_dir);
+    remove_hicolor_icons(&app.app_id);
+    cfg.icon = write_icon_files(&app.profile_dir, &app.app_id, &cfg.name, Some(icon))?;
+    cfg.save(&app.profile_dir)
+}
+
+/// Install a replacement icon for an installed app, with the
+/// cache refresh and shell restart that make it visible.
+#[allow(dead_code)]
+pub fn install_icon(slug: &str, icon: &(Vec<u8>, IconKind)) -> Result<WebApp, String> {
+    let app = get_app(slug)?;
+    swap_icon_files(&app, icon)?;
+    refresh_icon_cache();
+    restart_shell_for_icon_change();
+    get_app(slug)
+}
+
+/// Install a replacement icon without the cache/shell
+/// refresh; the caller performs them once after a batch.
+pub fn install_icon_batched(slug: &str, icon: &(Vec<u8>, IconKind)) -> Result<WebApp, String> {
+    let app = get_app(slug)?;
+    swap_icon_files(&app, icon)?;
+    get_app(slug)
+}
+
 /// Restart the Noctalia shell after an icon is installed or
 /// replaced, so the bar picks the new icon up immediately.
 ///
@@ -1043,7 +1099,7 @@ fn stop_host_process(app: &WebApp) -> Result<(), String> {
 /// Best-effort: only attempted when the noctalia user service
 /// is active, and any failure is ignored (headless runs,
 /// tests, other shells).
-fn restart_shell_for_icon_change() {
+pub(crate) fn restart_shell_for_icon_change() {
     let active = std::process::Command::new("systemctl")
         .args(["--user", "is-active", "--quiet", "noctalia.service"])
         .status()
@@ -1058,7 +1114,7 @@ fn restart_shell_for_icon_change() {
 
 /// Best-effort icon-cache refresh after icons are removed; a
 /// missing gtk-update-icon-cache or a failed run is not an error.
-fn refresh_icon_cache() {
+pub(crate) fn refresh_icon_cache() {
     let _ = std::process::Command::new("gtk-update-icon-cache")
         .arg("--force")
         .arg("--ignore-theme-index")
@@ -1233,6 +1289,9 @@ pub fn remove_app(slug: &str) -> Result<(), String> {
     refresh_icon_cache();
     std::fs::remove_dir_all(&app.profile_dir)
         .map_err(|e| format!("cannot remove profile: {}", e))?;
+    // Drop the app's auto-color bookkeeping (original icon,
+    // per-theme recolors), if any.
+    crate::autocolor::forget(slug);
     Ok(())
 }
 

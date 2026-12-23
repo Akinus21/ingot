@@ -19,9 +19,12 @@
 //!   ingot set <slug> force_mobile=true|false
 //!   ingot edit <slug> [--name N] [--url U] [--icon PATH]
 //!                     [--mobile|--no-mobile]
+//!   ingot autocolor apply      recolor icons to the Noctalia
+//!                              theme (auto color must be on)
 //!   ingot remove <slug> --yes  uninstall (deletes app data)
 //!   ingot --version
 
+mod autocolor;
 mod core;
 mod theme;
 mod ui;
@@ -49,6 +52,7 @@ fn main() -> ExitCode {
         Some("remove") => cli_remove(&args[1..]),
         Some("set") => cli_set(&args[1..]),
         Some("edit") => cli_edit(&args[1..]),
+        Some("autocolor") => cli_autocolor(&args[1..]),
         Some(url) if looks_like_url(url) => ui::run(Some(url.to_string())),
         Some(other) => usage_error(&format!("unknown argument '{}'", other)),
     }
@@ -58,6 +62,26 @@ fn looks_like_url(s: &str) -> bool {
     s.starts_with("http://")
         || s.starts_with("https://")
         || (s.contains('.') && !s.chars().any(char::is_whitespace))
+}
+
+/// `ingot autocolor apply` — the headless entry point the
+/// systemd path unit runs when the Noctalia theme changes.
+/// Applies the current theme's recolor to every app (only
+/// when auto color is enabled; see src/autocolor.rs).
+fn cli_autocolor(args: &[String]) -> ExitCode {
+    match args.first().map(String::as_str) {
+        Some("apply") => match autocolor::apply() {
+            Ok(msg) => {
+                println!("{}", msg);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("ingot: {}", e);
+                ExitCode::FAILURE
+            }
+        },
+        _ => usage_error("usage: ingot autocolor apply"),
+    }
 }
 
 fn print_usage() {
@@ -79,6 +103,7 @@ fn print_usage() {
          \x20     --url URL              new start URL\n\
          \x20     --icon PATH            new icon image (png, svg, jpg, ...)\n\
          \x20     --mobile/--no-mobile   present as a mobile browser, or not\n\
+         \x20 ingot autocolor apply      recolor icons to the Noctalia theme\n\
          \x20 ingot remove <slug> --yes  uninstall (deletes app data)\n\
          \x20 ingot --version"
     );

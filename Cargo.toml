@@ -20,6 +20,14 @@ scraper = "0.22"
 # Icon decode/resize/re-encode to PNG.
 image = "0.25"
 dirs = "6"
+# Auto color (src/autocolor.rs): the recolor method ported
+# from AKSprayPaint — OKLCH color math (palette), k-means
+# palette extraction (quantette), SVG rewriting (quick-xml),
+# and content hashes for original/recolor bookkeeping (sha2).
+palette = { version = "0.7", features = ["std"] }
+quantette = "0.5"
+quick-xml = "0.37"
+sha2 = "0.10"
 # /proc scanning and kill(2) for stopping a running host process
 # on uninstall (core.rs). Already in the tree transitively.
 libc = "0.2"

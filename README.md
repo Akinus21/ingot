@@ -69,6 +69,30 @@ them at launch. `force_mobile` makes the app present as a
 phone browser (mobile user agent), so the site serves its
 mobile UI.
 
+## Auto color with Noctalia
+
+Ingot bundles the Niello Icons pack (184 icons): the
+Homebrew formula stages it at install time and Ingot copies
+it into `~/.local/share/ingot/icon-pack/` on first run,
+where the edit dialog's "Choose from Niello Icons…" picker
+opens.
+
+When Noctalia is detected (its config dir and rendered
+`colors.json` palette), a toggle appears at the bottom of
+the app list: **Auto color icons with Noctalia**. While it
+is on, every web app's icon is recolored to the active
+Noctalia theme and swapped in everywhere the icon lives,
+and a systemd user path unit watching Noctalia's palette
+re-runs the recolor (`ingot autocolor apply`) whenever the
+theme changes — even while Ingot is closed. The recolor
+method is AKSprayPaint's (the SprayPaint plugin's engine):
+OKLCH anchor transfer from the theme palette for raster
+icons, nearest-slot mapping for SVGs. Recolored icons are
+stored per theme in `~/.local/share/ingot/recolored/<Theme>/`;
+each app's original icon is kept in
+`~/.local/share/ingot/originals/` and restored when the
+toggle is switched off.
+
 ## Build
 
 ```sh

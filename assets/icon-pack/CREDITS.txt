@@ -1,0 +1,49 @@
+Niello Icons — credits and sources
+==================================
+
+Style: Purple Haze, from Gabriel's own Purple Haze Icons pack
+(~/workspace/purple-haze-icons): near-black purple #0C070D, purple #6B3FA0,
+lime #A8E000. Tiles are rounded squares with a subtle purple radial depth;
+glyphs are lime. Line glyphs keep the pack's single-weight line quality
+(stroke 2.6 on a 48 grid, round caps and joins).
+
+Glyph sources
+-------------
+1. Simple Icons 16.41.0 — https://simpleicons.org
+   License: CC0 1.0 Universal (public domain dedication).
+   Used for most brand marks (Google apps and popular web apps).
+   Note: the simple-icons Medium path in 16.41.0 is defective upstream
+   (renders cropped); Medium here is a hand-drawn M monogram instead.
+
+2. Lucide (lucide-static 1.96.0) — https://lucide.dev
+   License: ISC. Copyright (c) Lucide contributors.
+   Used for generic glyphs the pack does not cover (download, upload,
+   RSS, printer, trash, receipt, ticket, gift, weather variants, etc.)
+   and for the Google Vault and Google Podcasts fallbacks.
+
+3. Purple Haze Icons pack (Gabriel's own icon pack, by Victoria)
+   Used for all generic glyphs the pack already draws, for Google apps
+   simple-icons does not carry (Contacts, Wallet, Phone, Clock,
+   Calculator, Recorder, Play Books, Fit, One, Sites), and for brand
+   reinterpretations where simple-icons has removed the mark
+   (ChatGPT, LinkedIn, Canva, Hulu, Amazon, Xbox) or never had one.
+   Where Gabriel's pack already maps an app to a category glyph
+   (Slack -> chat, Teams -> video, Disney+ -> castle, Prime Video ->
+   prime smile, ESPN -> bolt, Walmart -> spark, Weather Channel ->
+   weather, Nintendo -> gamepad), this archive follows the same mapping.
+   Every such fallback is flagged with * in INDEX.html and the contact
+   sheets, with the reason stated.
+
+Build tools (not distributed content): @resvg/resvg-js 2.6.2 (MPL-2.0)
+for SVG -> PNG rendering at 512x512.
+
+Layout: PNG renders in Google/, Web Apps/, Generic/; SVG masters mirror
+the same groups under svg/. INDEX.html and contact-*.png show every icon.
+Revision history
+----------------
+2026-12-23 — Glyph scale-up. Glyph artwork, tiles, and palette unchanged;
+only glyph scale and centering changed. Each glyph's bounding box now
+fills ~75% of the tile width (measured range 73–75% across the set).
+Before this revision glyphs filled roughly 31–59% of the tile width
+(median ~59% for brand marks, ~51% for line glyphs), which read too
+small in the top bar. All 184 PNGs and SVG masters re-rendered.

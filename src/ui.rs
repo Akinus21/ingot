@@ -23,6 +23,9 @@ pub fn run(prefill: Option<String>) -> ExitCode {
     // include the install prefix. Best-effort: never block the
     // GUI on it.
     let _ = core::ensure_self_launcher();
+    // First run also lands the bundled Niello Icons pack in
+    // Ingot's resource dir (best-effort, like the launcher).
+    crate::autocolor::ensure_icon_pack();
     // HANDLES_COMMAND_LINE so the URL argument Iron's hook passes
     // (`ingot <url>`) is not rejected by GApplication's own argv
     // parsing before activate fires.
@@ -155,8 +158,35 @@ fn build_window(app: &adw::Application, prefill: Option<String>) {
     detail_stack.add_named(&detail_scroll, Some("detail"));
     detail_stack.set_hexpand(true);
 
+    // Left column: the app list, plus — only when Noctalia
+    // is detected — the auto color toggle at the bottom
+    // (src/autocolor.rs).
+    let left_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    scrolled.set_vexpand(true);
+    left_col.append(&scrolled);
+    let mut autocolor_switch: Option<gtk4::Switch> = None;
+    if crate::autocolor::noctalia_detected() {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        row.set_margin_start(12);
+        row.set_margin_end(12);
+        row.set_margin_top(10);
+        row.set_margin_bottom(10);
+        let label = gtk4::Label::new(Some("Auto color icons with Noctalia"));
+        label.set_halign(gtk4::Align::Start);
+        label.set_hexpand(true);
+        label.set_wrap(true);
+        let sw = gtk4::Switch::new();
+        sw.set_valign(gtk4::Align::Center);
+        sw.set_active(crate::autocolor::is_enabled());
+        row.append(&label);
+        row.append(&sw);
+        left_col.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        left_col.append(&row);
+        autocolor_switch = Some(sw);
+    }
+
     let panes = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    panes.append(&scrolled);
+    panes.append(&left_col);
     panes.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
     panes.append(&detail_stack);
 
@@ -294,9 +324,56 @@ fn build_window(app: &adw::Application, prefill: Option<String>) {
         window.add_controller(keys);
     }
 
+    // Auto color toggle wiring (the switch exists only when
+    // Noctalia was detected).
+    if let Some(sw) = &autocolor_switch {
+        let st = state.clone();
+        let stack = stack.clone();
+        sw.connect_active_notify(move |sw| {
+            if st.syncing.get() {
+                return;
+            }
+            let on = sw.is_active();
+            match crate::autocolor::set_enabled(on) {
+                Ok(msg) => {
+                    toast(&st, &msg);
+                    refresh_list(&st, &stack, st.selected.borrow().as_deref());
+                }
+                Err(e) => {
+                    toast(&st, &format!("Auto color failed: {}", e));
+                    // Reflect reality on the switch, without
+                    // re-entering this handler.
+                    let actual = crate::autocolor::is_enabled();
+                    if sw.is_active() != actual {
+                        st.syncing.set(true);
+                        sw.set_active(actual);
+                        st.syncing.set(false);
+                    }
+                }
+            }
+        });
+    }
+
     refresh_list(&state, &stack, None);
     window.present();
     state.list_box.grab_focus();
+
+    // Auto color catch-up: if the theme changed while Ingot
+    // was closed (and the watcher missed it), apply now.
+    if crate::autocolor::is_enabled() {
+        let applied = crate::autocolor::load_state().applied_theme;
+        if let Ok(current) = crate::autocolor::current_theme_name() {
+            if applied.as_deref() != Some(current.as_str()) {
+                match crate::autocolor::apply() {
+                    Ok(msg) => {
+                        toast(&state, &msg);
+                        refresh_list(&state, &stack, None);
+                    }
+                    Err(e) => eprintln!("ingot: auto color catch-up failed: {}", e),
+                }
+            }
+        }
+    }
 
     if let Some(url) = prefill {
         show_create_dialog(&state, &stack, Some(url));
@@ -699,9 +776,17 @@ fn show_edit_dialog(state: &Rc<State>, stack: &gtk4::Stack, slug: &str) {
     fetch_icon_btn.set_halign(gtk4::Align::Start);
     let choose_icon_btn = gtk4::Button::with_label("Choose image file…");
     choose_icon_btn.set_halign(gtk4::Align::Start);
+    // The bundled Niello Icons pack, when installed, is one
+    // click away from the same picker (it opens there).
+    let pack_icon_btn = gtk4::Button::with_label("Choose from Niello Icons…");
+    pack_icon_btn.set_halign(gtk4::Align::Start);
+    let pack_available = crate::autocolor::pack_dir().is_dir();
     let icon_buttons = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     icon_buttons.append(&fetch_icon_btn);
     icon_buttons.append(&choose_icon_btn);
+    if pack_available {
+        icon_buttons.append(&pack_icon_btn);
+    }
     let icon_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     icon_row.append(&icon_image);
     icon_row.append(&icon_buttons);
@@ -821,6 +906,45 @@ fn show_edit_dialog(state: &Rc<State>, stack: &gtk4::Stack, slug: &str) {
             for pat in [
                 "*.png", "*.svg", "*.jpg", "*.jpeg", "*.webp", "*.ico", "*.gif",
             ] {
+                filter.add_pattern(pat);
+            }
+            let filters = gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&filter);
+            picker.set_filters(Some(&filters));
+            picker.set_default_filter(Some(&filter));
+            let status = status.clone();
+            let icon_image = icon_image.clone();
+            let pending_icon = pending_icon.clone();
+            picker.open(Some(&dialog2), gio::Cancellable::NONE, move |result| {
+                let Ok(file) = result else {
+                    return;
+                };
+                let Some(path) = file.path() else {
+                    return;
+                };
+                match core::load_icon_file(&path) {
+                    Ok(icon) => {
+                        *pending_icon.borrow_mut() = Some(icon);
+                        icon_image.set_from_file(Some(&path));
+                        status.set_text("Icon chosen — Save to use it.");
+                    }
+                    Err(e) => status.set_text(&e),
+                }
+            });
+        });
+    }
+    if pack_available {
+        let dialog2 = dialog.clone();
+        let status = status.clone();
+        let icon_image = icon_image.clone();
+        let pending_icon = pending_icon.clone();
+        pack_icon_btn.connect_clicked(move |_| {
+            let picker = gtk4::FileDialog::new();
+            picker.set_title("Choose an icon from the Niello Icons pack");
+            picker.set_initial_folder(Some(&gio::File::for_path(crate::autocolor::pack_dir())));
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some("Images"));
+            for pat in ["*.png", "*.svg"] {
                 filter.add_pattern(pat);
             }
             let filters = gio::ListStore::new::<gtk4::FileFilter>();
