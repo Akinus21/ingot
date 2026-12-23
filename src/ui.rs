@@ -56,6 +56,7 @@ struct State {
     detail_icon: gtk4::Image,
     tray_switch: gtk4::Switch,
     autostart_switch: gtk4::Switch,
+    mobile_switch: gtk4::Switch,
     toasts: adw::ToastOverlay,
     window: adw::ApplicationWindow,
     _theme: crate::theme::ThemeWatcher,
@@ -119,6 +120,12 @@ fn build_window(app: &adw::Application, prefill: Option<String>) {
     );
     let autostart_switch = autostart_row.1;
     detail_box.append(&autostart_row.0);
+    let mobile_row = switch_row(
+        "Force mobile site",
+        "Present as a phone browser so the site serves its mobile UI; applies on next launch",
+    );
+    let mobile_switch = mobile_row.1;
+    detail_box.append(&mobile_row.0);
 
     let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     actions.set_margin_top(12);
@@ -170,6 +177,7 @@ fn build_window(app: &adw::Application, prefill: Option<String>) {
         detail_icon,
         tray_switch,
         autostart_switch,
+        mobile_switch,
         toasts,
         window: window.clone(),
         _theme: theme,
@@ -215,6 +223,17 @@ fn build_window(app: &adw::Application, prefill: Option<String>) {
             }
             if let Some(slug) = st.selected.borrow().clone() {
                 apply_flag(&st, &slug, "autostart", sw.is_active());
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        state.mobile_switch.connect_active_notify(move |sw| {
+            if st.syncing.get() {
+                return;
+            }
+            if let Some(slug) = st.selected.borrow().clone() {
+                apply_flag(&st, &slug, "force_mobile", sw.is_active());
             }
         });
     }
@@ -384,6 +403,7 @@ fn refresh_detail(state: &Rc<State>, stack: &gtk4::Stack) {
             state.syncing.set(true);
             state.tray_switch.set_active(app.close_to_tray);
             state.autostart_switch.set_active(app.autostart);
+            state.mobile_switch.set_active(app.force_mobile);
             state.syncing.set(false);
         }
     }
@@ -396,6 +416,7 @@ fn apply_flag(state: &Rc<State>, slug: &str, flag: &str, value: bool) {
                 match flag {
                     "close_to_tray" => app.close_to_tray = value,
                     "autostart" => app.autostart = value,
+                    "force_mobile" => app.force_mobile = value,
                     _ => {}
                 }
             }
@@ -487,6 +508,8 @@ fn show_create_dialog(state: &Rc<State>, stack: &gtk4::Stack, prefill: Option<St
     let tray_check =
         gtk4::CheckButton::with_label("Close to tray (keep running when the window closes)");
     let autostart_check = gtk4::CheckButton::with_label("Start at login (hidden in the tray)");
+    let mobile_check =
+        gtk4::CheckButton::with_label("Force mobile site (present as a phone browser)");
 
     let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     buttons.set_halign(gtk4::Align::End);
@@ -505,6 +528,7 @@ fn show_create_dialog(state: &Rc<State>, stack: &gtk4::Stack, prefill: Option<St
     vbox.append(&name_entry);
     vbox.append(&tray_check);
     vbox.append(&autostart_check);
+    vbox.append(&mobile_check);
     vbox.append(&buttons);
     dialog.set_child(Some(&vbox));
 
@@ -592,6 +616,7 @@ fn show_create_dialog(state: &Rc<State>, stack: &gtk4::Stack, prefill: Option<St
                 icon: d.icon.clone(),
                 close_to_tray: tray_check.is_active(),
                 autostart: autostart_check.is_active(),
+                force_mobile: mobile_check.is_active(),
             };
             match core::create_app(spec) {
                 Ok(app) => {
@@ -695,6 +720,9 @@ fn show_edit_dialog(state: &Rc<State>, stack: &gtk4::Stack, slug: &str) {
     tray_check.set_active(app.close_to_tray);
     let autostart_check = gtk4::CheckButton::with_label("Start at login (hidden in the tray)");
     autostart_check.set_active(app.autostart);
+    let mobile_check =
+        gtk4::CheckButton::with_label("Force mobile site (present as a phone browser)");
+    mobile_check.set_active(app.force_mobile);
 
     let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     buttons.set_halign(gtk4::Align::End);
@@ -714,6 +742,7 @@ fn show_edit_dialog(state: &Rc<State>, stack: &gtk4::Stack, slug: &str) {
     vbox.append(&status);
     vbox.append(&tray_check);
     vbox.append(&autostart_check);
+    vbox.append(&mobile_check);
     vbox.append(&buttons);
     dialog.set_child(Some(&vbox));
 
@@ -843,6 +872,7 @@ fn show_edit_dialog(state: &Rc<State>, stack: &gtk4::Stack, slug: &str) {
                 icon: pending_icon.borrow().clone(),
                 close_to_tray: tray_check.is_active(),
                 autostart: autostart_check.is_active(),
+                force_mobile: mobile_check.is_active(),
             };
             match core::update_app(&slug, spec) {
                 Ok(updated) => {

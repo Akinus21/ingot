@@ -40,12 +40,13 @@ and icons as its own program. The full contract lives in Iron's
 ```text
 ingot                      open the manager window
 ingot <url>                create flow prefilled (Iron's :install-app calls this)
-ingot add <url> [--name N] [--close-to-tray] [--autostart]
+ingot add <url> [--name N] [--close-to-tray] [--autostart] [--mobile]
 ingot list
 ingot launch <slug>
 ingot set <slug> close_to_tray=true|false
 ingot set <slug> autostart=true|false
-ingot edit <slug> [--name N] [--url U] [--icon PATH]
+ingot set <slug> force_mobile=true|false
+ingot edit <slug> [--name N] [--url U] [--icon PATH] [--mobile|--no-mobile]
 ingot remove <slug> --yes  uninstall (deletes the app's local data)
 ```
 
@@ -62,7 +63,10 @@ data, and the updated values show up in the list and the
 launchers immediately, with no reinstall.
 
 Per-app settings live in the profile's `app.toml`
-(`close_to_tray`, `autostart`); Iron reads them at launch.
+(`close_to_tray`, `autostart`, `force_mobile`); Iron reads
+them at launch. `force_mobile` makes the app present as a
+phone browser (mobile user agent), so the site serves its
+mobile UI.
 
 ## Build
 

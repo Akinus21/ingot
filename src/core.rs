@@ -72,6 +72,10 @@ pub struct AppConfig {
     pub close_to_tray: bool,
     #[serde(default)]
     pub autostart: bool,
+    /// Present as a mobile browser (mobile user agent) so the
+    /// site serves its mobile UI. Iron reads this at launch.
+    #[serde(default)]
+    pub force_mobile: bool,
 }
 
 fn default_schema() -> u32 {
@@ -108,6 +112,7 @@ pub struct WebApp {
     pub icon_file: Option<PathBuf>,
     pub close_to_tray: bool,
     pub autostart: bool,
+    pub force_mobile: bool,
 }
 
 impl WebApp {
@@ -131,6 +136,7 @@ impl WebApp {
             icon_file,
             close_to_tray: cfg.close_to_tray,
             autostart: cfg.autostart,
+            force_mobile: cfg.force_mobile,
         })
     }
 }
@@ -538,6 +544,7 @@ pub struct CreateSpec {
     pub icon: Option<(Vec<u8>, IconKind)>,
     pub close_to_tray: bool,
     pub autostart: bool,
+    pub force_mobile: bool,
 }
 
 /// Cast a new web app: profile dir + app.toml + icons + launcher.
@@ -558,6 +565,7 @@ pub fn create_app(spec: CreateSpec) -> Result<WebApp, String> {
         icon: icon_field,
         close_to_tray: spec.close_to_tray,
         autostart: spec.autostart,
+        force_mobile: spec.force_mobile,
     };
     cfg.save(&profile)?;
 
@@ -816,6 +824,7 @@ pub fn set_flag(slug: &str, flag: &str, value: bool) -> Result<WebApp, String> {
     match flag {
         "close_to_tray" => cfg.close_to_tray = value,
         "autostart" => cfg.autostart = value,
+        "force_mobile" => cfg.force_mobile = value,
         other => return Err(format!("unknown setting '{}'", other)),
     }
     cfg.save(&profile)?;
@@ -839,6 +848,7 @@ pub struct EditSpec {
     pub icon: Option<(Vec<u8>, IconKind)>,
     pub close_to_tray: bool,
     pub autostart: bool,
+    pub force_mobile: bool,
 }
 
 /// Edit an installed app in place: every field the create
@@ -872,6 +882,7 @@ pub fn update_app(slug: &str, spec: EditSpec) -> Result<WebApp, String> {
     cfg.start_url = start_url;
     cfg.close_to_tray = spec.close_to_tray;
     cfg.autostart = spec.autostart;
+    cfg.force_mobile = spec.force_mobile;
 
     if let Some(icon) = &spec.icon {
         clear_icon_files(&profile);
@@ -1413,6 +1424,7 @@ mod tests {
             icon: Some("icon.png".into()),
             close_to_tray: false,
             autostart: false,
+            force_mobile: false,
         };
         let text = desktop_entry("excalidraw", &cfg, false);
         assert!(text.contains("Exec=iron --app-profile "));
@@ -1475,9 +1487,11 @@ mod tests {
             icon: Some((png_bytes(), IconKind::Other)),
             close_to_tray: false,
             autostart: false,
+            force_mobile: false,
         })
         .unwrap();
         assert_eq!(created.slug, "before");
+        assert!(!created.force_mobile);
         let profile = created.profile_dir.clone();
         assert!(profile.join("icon.png").exists());
         assert!(profile.join("tray-icon.png").exists());
@@ -1498,6 +1512,7 @@ mod tests {
                 icon: Some((svg.to_vec(), IconKind::Svg)),
                 close_to_tray: true,
                 autostart: true,
+                force_mobile: true,
             },
         )
         .unwrap();
@@ -1509,12 +1524,25 @@ mod tests {
         assert_eq!(updated.start_url, "https://example.org/some/page");
         assert!(updated.close_to_tray);
         assert!(updated.autostart);
+        assert!(updated.force_mobile);
 
         // The change is what is actually stored.
         let cfg = AppConfig::load(&profile).unwrap();
         assert_eq!(cfg.name, "After Name");
         assert_eq!(cfg.start_url, "https://example.org/some/page");
         assert_eq!(cfg.icon.as_deref(), Some("icon.svg"));
+        assert!(cfg.force_mobile);
+
+        // set_flag flips force_mobile on its own, like the
+        // other flags.
+        let flagged = set_flag("before", "force_mobile", false).unwrap();
+        assert!(!flagged.force_mobile);
+        assert!(!AppConfig::load(&profile).unwrap().force_mobile);
+        assert!(
+            set_flag("before", "force_mobile", true)
+                .unwrap()
+                .force_mobile
+        );
 
         // Icon swap: new file in, old files (profile png, tray
         // copy, hicolor pngs) gone; hicolor svg installed.
@@ -1549,10 +1577,12 @@ mod tests {
                 icon: None,
                 close_to_tray: true,
                 autostart: false,
+                force_mobile: true,
             },
         )
         .unwrap();
         assert_eq!(kept.icon_file, Some(profile.join("icon.svg")));
+        assert!(kept.force_mobile);
         assert!(!autostart_dir()
             .join(format!("{}.desktop", created.app_id))
             .exists());
@@ -1568,6 +1598,7 @@ mod tests {
             icon: None,
             close_to_tray: false,
             autostart: false,
+            force_mobile: false,
         })
         .unwrap();
         fn base_edit() -> EditSpec {
@@ -1577,6 +1608,7 @@ mod tests {
                 icon: None,
                 close_to_tray: false,
                 autostart: false,
+                force_mobile: false,
             }
         }
         // Empty name.
@@ -1622,10 +1654,18 @@ mod tests {
             icon: Some("icon.png".into()),
             close_to_tray: true,
             autostart: false,
+            force_mobile: true,
         };
         let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("force_mobile = true"));
         let back: AppConfig = toml::from_str(&text).unwrap();
         assert_eq!(back.name, "Test");
         assert!(back.close_to_tray);
+        assert!(back.force_mobile);
+        // Older app.tomls without the field load with it off.
+        let old: AppConfig =
+            toml::from_str("schema = 1\nname = \"Old\"\nstart_url = \"https://example.com/\"\n")
+                .unwrap();
+        assert!(!old.force_mobile);
     }
 }

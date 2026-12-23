@@ -11,12 +11,14 @@
 //!                              flow prefilled (Iron's :install-app
 //!                              hook calls it this way)
 //!   ingot add <url> [--name N] [--close-to-tray] [--autostart]
-//!                              create a web app without the GUI
+//!                              [--mobile] create without the GUI
 //!   ingot list                 list installed web apps
 //!   ingot launch <slug>        launch an installed web app
 //!   ingot set <slug> close_to_tray=true|false
 //!   ingot set <slug> autostart=true|false
+//!   ingot set <slug> force_mobile=true|false
 //!   ingot edit <slug> [--name N] [--url U] [--icon PATH]
+//!                     [--mobile|--no-mobile]
 //!   ingot remove <slug> --yes  uninstall (deletes app data)
 //!   ingot --version
 
@@ -68,13 +70,15 @@ fn print_usage() {
          \x20     --name NAME            app name (default: from the site)\n\
          \x20     --close-to-tray        closing the window hides to the tray\n\
          \x20     --autostart            start hidden at login\n\
+         \x20     --mobile               present as a mobile browser\n\
          \x20 ingot list                 list installed web apps\n\
          \x20 ingot launch <slug>        launch an installed web app\n\
-         \x20 ingot set <slug> k=v       close_to_tray / autostart, true|false\n\
+         \x20 ingot set <slug> k=v       close_to_tray / autostart / force_mobile, true|false\n\
          \x20 ingot edit <slug> [flags]  edit an installed app in place\n\
          \x20     --name NAME            new name\n\
          \x20     --url URL              new start URL\n\
          \x20     --icon PATH            new icon image (png, svg, jpg, ...)\n\
+         \x20     --mobile/--no-mobile   present as a mobile browser, or not\n\
          \x20 ingot remove <slug> --yes  uninstall (deletes app data)\n\
          \x20 ingot --version"
     );
@@ -101,6 +105,7 @@ fn cli_add(args: &[String]) -> ExitCode {
     let mut name: Option<String> = None;
     let mut close_to_tray = false;
     let mut autostart = false;
+    let mut force_mobile = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -113,6 +118,7 @@ fn cli_add(args: &[String]) -> ExitCode {
             }
             "--close-to-tray" => close_to_tray = true,
             "--autostart" => autostart = true,
+            "--mobile" => force_mobile = true,
             other if !other.starts_with("--") && url.is_none() => url = Some(other.to_string()),
             other => return usage_error(&format!("unknown add argument '{}'", other)),
         }
@@ -134,6 +140,7 @@ fn cli_add(args: &[String]) -> ExitCode {
         icon: discovered.icon.clone(),
         close_to_tray,
         autostart,
+        force_mobile,
     };
     match core::create_app(spec) {
         Ok(app) => {
@@ -163,6 +170,9 @@ fn cli_list() -> ExitCode {
         }
         if app.autostart {
             flags.push("autostart");
+        }
+        if app.force_mobile {
+            flags.push("mobile");
         }
         println!(
             "{:<24} {:<28} {}{}",
@@ -196,6 +206,7 @@ fn cli_edit(args: &[String]) -> ExitCode {
     let mut name: Option<String> = None;
     let mut url: Option<String> = None;
     let mut icon_path: Option<String> = None;
+    let mut force_mobile: Option<bool> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -211,6 +222,8 @@ fn cli_edit(args: &[String]) -> ExitCode {
                     None => return usage_error(&format!("{} needs a value", flag)),
                 }
             }
+            "--mobile" => force_mobile = Some(true),
+            "--no-mobile" => force_mobile = Some(false),
             other if !other.starts_with("--") && slug.is_none() => slug = Some(other.to_string()),
             other => return usage_error(&format!("unknown edit argument '{}'", other)),
         }
@@ -219,8 +232,10 @@ fn cli_edit(args: &[String]) -> ExitCode {
     let Some(slug) = slug else {
         return usage_error("edit needs a slug (see `ingot list`)");
     };
-    if name.is_none() && url.is_none() && icon_path.is_none() {
-        return usage_error("edit needs at least one of --name, --url, --icon");
+    if name.is_none() && url.is_none() && icon_path.is_none() && force_mobile.is_none() {
+        return usage_error(
+            "edit needs at least one of --name, --url, --icon, --mobile, --no-mobile",
+        );
     }
     let app = match core::get_app(&slug) {
         Ok(a) => a,
@@ -245,6 +260,7 @@ fn cli_edit(args: &[String]) -> ExitCode {
         icon,
         close_to_tray: app.close_to_tray,
         autostart: app.autostart,
+        force_mobile: force_mobile.unwrap_or(app.force_mobile),
     };
     match core::update_app(&slug, spec) {
         Ok(app) => {
