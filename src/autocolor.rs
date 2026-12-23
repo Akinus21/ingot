@@ -371,6 +371,32 @@ fn recolored_path(theme_name: &str, slug: &str, kind: &str) -> PathBuf {
     recolored_dir(theme_name).join(format!("{}.{}", slug, kind))
 }
 
+/// Store a recolored variant in its theme folder.
+///
+/// Storage contract (explicit, tested): exactly ONE file
+/// per entry per theme folder, at a deterministic path
+/// derived only from the entry's slug — never from a
+/// timestamp or generation counter. Storing again for the
+/// same entry and theme OVERWRITES that file in place, so
+/// theme folders can never accumulate duplicate or
+/// generation-suffixed copies of the same icon. (The
+/// SprayPaint cascade is the failure mode this avoids:
+/// thousands of repetitive output files.) Deleting an
+/// entry removes its per-theme files with it (see
+/// forget()).
+fn store_recolored(
+    theme_name: &str,
+    slug: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let dir = recolored_dir(theme_name);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    let path = recolored_path(theme_name, slug, ext);
+    std::fs::write(&path, bytes).map_err(|e| format!("cannot store recolored icon: {}", e))?;
+    Ok(path)
+}
+
 // ---------------------------------------------------------------------------
 // Raster recolor — akspraypaint's OKLCH anchor transfer
 // (utils/recolor.rs: fallback_mappings + transfer_pixel,
@@ -654,6 +680,114 @@ mod raster {
             hue: OklabHue::from_degrees(orig.hue.into_positive_degrees() + hue_shift_deg),
         };
         oklch_to_rgb(&gamut_clamp(out))
+    }
+
+    /// Minimum OKLCH lightness separation between an icon's
+    /// glyph and the bar background for the glyph to read
+    /// clearly at tray size.
+    pub const MIN_GLYPH_BAR_DL: f32 = 0.30;
+
+    /// Glyph-vs-bar contrast step (Gabriel's requirement):
+    /// the recolored icon sits in the Noctalia top bar, whose
+    /// background is the theme's surface color. If the
+    /// recolored glyph would sit too close in lightness to
+    /// that background (dark glyph on a dark bar, light glyph
+    /// on a light bar), shift the GLYPH pixels' lightness —
+    /// preserving each pixel's offset from the glyph mean,
+    /// so the glyph's internal structure survives — until it
+    /// reads clearly: light glyph for a dark bar, dark glyph
+    /// for a light bar. The icon's tile/background pixels are
+    /// not touched, so the tile treatment stays as the
+    /// recolor made it. Returns true when it adjusted.
+    ///
+    /// The glyph is estimated as the opaque pixels that
+    /// differ from the icon's background color (the corner
+    /// color); for tile-less icons (transparent corners)
+    /// every opaque pixel is glyph.
+    pub fn ensure_glyph_contrast(img: &mut image::RgbaImage, theme: &super::NoctaliaTheme) -> bool {
+        let bar_l = rgb_array_to_oklch(theme.surface).l;
+        let (w, h) = img.dimensions();
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let corners = [
+            *img.get_pixel(0, 0),
+            *img.get_pixel(w - 1, 0),
+            *img.get_pixel(0, h - 1),
+            *img.get_pixel(w - 1, h - 1),
+        ];
+        let bg = if corners.iter().all(|c| c[3] < 128) {
+            None // transparent background: all opaque px are glyph
+        } else {
+            let mut px = [0u32; 4];
+            for c in &corners {
+                for i in 0..4 {
+                    px[i] += c[i] as u32;
+                }
+            }
+            Some([(px[0] / 4) as u8, (px[1] / 4) as u8, (px[2] / 4) as u8])
+        };
+        let bg_lch = bg.map(rgb_array_to_oklch);
+        let is_glyph = |p: &image::Rgba<u8>| -> bool {
+            if p[3] < 128 {
+                return false;
+            }
+            match bg_lch {
+                None => true,
+                Some(b) => oklch_dist(&rgb_to_oklch(&image::Rgb([p[0], p[1], p[2]])), &b) > 0.05,
+            }
+        };
+        let mut sum_l = 0.0f32;
+        let mut n = 0usize;
+        for p in img.pixels() {
+            if is_glyph(p) {
+                sum_l += rgb_to_oklch(&image::Rgb([p[0], p[1], p[2]])).l;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return false;
+        }
+        let mean_l = sum_l / n as f32;
+        if (mean_l - bar_l).abs() >= MIN_GLYPH_BAR_DL {
+            return false;
+        }
+        let target = if bar_l < 0.55 { 0.88 } else { 0.12 };
+        let delta = target - mean_l;
+        for p in img.pixels_mut() {
+            if !is_glyph(p) {
+                continue;
+            }
+            let lch = rgb_to_oklch(&image::Rgb([p[0], p[1], p[2]]));
+            let shifted = Oklch {
+                l: (lch.l + delta).clamp(0.03, 0.97),
+                ..lch
+            };
+            let out = oklch_to_rgb(&gamut_clamp(shifted));
+            p[0] = out[0];
+            p[1] = out[1];
+            p[2] = out[2];
+        }
+        true
+    }
+
+    /// Mean lightness of a set of colors (SVG contrast step).
+    pub fn mean_lightness(colors: &[[u8; 3]]) -> f32 {
+        if colors.is_empty() {
+            return 0.0;
+        }
+        colors.iter().map(|&c| rgb_array_to_oklch(c).l).sum::<f32>() / colors.len() as f32
+    }
+
+    /// Shift a color's lightness by delta (SVG contrast step).
+    pub fn shift_lightness(c: [u8; 3], delta: f32) -> [u8; 3] {
+        let lch = rgb_array_to_oklch(c);
+        let shifted = Oklch {
+            l: (lch.l + delta).clamp(0.03, 0.97),
+            ..lch
+        };
+        let out = oklch_to_rgb(&gamut_clamp(shifted));
+        [out[0], out[1], out[2]]
     }
 }
 
@@ -940,7 +1074,23 @@ pub fn recolor_icon(
         let content = std::str::from_utf8(bytes).map_err(|e| format!("SVG is not UTF-8: {}", e))?;
         let palette = svg::extract_svg_palette(content);
         let theme_colors = theme.palette();
-        let map = svg::build_svg_anchor_mappings(&palette, &theme_colors);
+        let mut map = svg::build_svg_anchor_mappings(&palette, &theme_colors);
+        // Glyph-vs-bar contrast, SVG form: if the mapped
+        // colors' mean lightness sits too close to the bar
+        // background's, shift every mapped color's lightness
+        // by the same delta (structure preserved, tile and
+        // glyph move together here because an SVG palette
+        // does not say which color is the tile).
+        let bar_l = raster::rgb_array_to_oklch(theme.surface).l;
+        let targets: Vec<[u8; 3]> = map.values().copied().collect();
+        let mean_l = raster::mean_lightness(&targets);
+        if !targets.is_empty() && (mean_l - bar_l).abs() < raster::MIN_GLYPH_BAR_DL {
+            let target = if bar_l < 0.55 { 0.88 } else { 0.12 };
+            let delta = target - mean_l;
+            for v in map.values_mut() {
+                *v = raster::shift_lightness(*v, delta);
+            }
+        }
         let out = svg::transfer_svg_colors(content, &map)?;
         return Ok((out.into_bytes(), IconKind::Svg));
     }
@@ -971,6 +1121,9 @@ pub fn recolor_icon(
         p[1] = t[1];
         p[2] = t[2];
     }
+    // Glyph-vs-bar contrast: the recolored glyph must read
+    // against the theme's bar background.
+    raster::ensure_glyph_contrast(&mut out, theme);
     let mut buf = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(out)
         .write_to(&mut buf, image::ImageFormat::Png)
@@ -1025,11 +1178,7 @@ fn capture_and_recolor_inner(
         .map_err(|e| format!("cannot store original icon: {}", e))?;
 
     let (recolored, _) = recolor_icon(&original, &kind, &theme)?;
-    let rdir = recolored_dir(&theme_name);
-    std::fs::create_dir_all(&rdir)
-        .map_err(|e| format!("cannot create {}: {}", rdir.display(), e))?;
-    std::fs::write(recolored_path(&theme_name, slug, ext), &recolored)
-        .map_err(|e| format!("cannot store recolored icon: {}", e))?;
+    store_recolored(&theme_name, slug, ext, &recolored)?;
 
     let mut state = load_state();
     state.entries.insert(
@@ -1114,11 +1263,7 @@ pub fn apply() -> Result<String, String> {
 
         // Recolor and store the per-theme variant.
         let (recolored, _) = recolor_icon(&original, &okind, &theme)?;
-        let rdir = recolored_dir(&theme_name);
-        std::fs::create_dir_all(&rdir)
-            .map_err(|e| format!("cannot create {}: {}", rdir.display(), e))?;
-        std::fs::write(recolored_path(&theme_name, &app.slug, ext), &recolored)
-            .map_err(|e| format!("cannot store recolored icon: {}", e))?;
+        store_recolored(&theme_name, &app.slug, ext, &recolored)?;
 
         let recolored_sha = sha256_hex(&recolored);
         state.entries.insert(
@@ -1441,6 +1586,75 @@ mod tests {
         let p = decoded.get_pixel(8, 8);
         assert_eq!(p[3], 255);
         assert_ne!([p[0], p[1], p[2]], [40, 80, 200], "pixel must change");
+    }
+
+    #[test]
+    fn recolored_path_is_deterministic() {
+        // One file per entry per theme, named from the entry
+        // alone — the precondition for overwrite-in-place.
+        let a = recolored_path("Purple_Haze", "gmail", "png");
+        let b = recolored_path("Purple_Haze", "gmail", "png");
+        assert_eq!(a, b);
+        assert_eq!(a.file_name().unwrap(), "gmail.png");
+        assert_ne!(a, recolored_path("Cream_Autumn", "gmail", "png"));
+        assert_ne!(a, recolored_path("Purple_Haze", "gmail", "svg"));
+    }
+
+    #[test]
+    fn glyph_contrast_flips_dark_glyph_on_dark_bar() {
+        // Dark tile, near-black glyph, dark bar (theme
+        // surface #141414-ish): the glyph must be lightened
+        // until it reads against the bar.
+        let mut img = image::RgbaImage::from_pixel(16, 16, image::Rgba([32, 32, 32, 255]));
+        for x in 6..10 {
+            for y in 6..10 {
+                img.put_pixel(x, y, image::Rgba([8, 8, 8, 255]));
+            }
+        }
+        let t = theme(); // surface [0x1A, 0x12, 0x1E] — dark bar
+        let adjusted = raster::ensure_glyph_contrast(&mut img, &t);
+        assert!(adjusted, "low-contrast glyph must be adjusted");
+        let glyph = img.get_pixel(8, 8);
+        let l = raster::rgb_to_oklch(&image::Rgb([glyph[0], glyph[1], glyph[2]])).l;
+        assert!(l > 0.6, "glyph must end light, got L={}", l);
+        // Tile pixels are not the glyph: corners keep the
+        // recolored tile treatment.
+        let corner = img.get_pixel(0, 0);
+        assert_eq!([corner[0], corner[1], corner[2]], [32, 32, 32]);
+    }
+
+    #[test]
+    fn glyph_contrast_flips_light_glyph_on_light_bar() {
+        // Light tile, near-white glyph, light bar: glyph
+        // must be darkened.
+        let mut light_theme = theme();
+        light_theme.surface = [0xEF, 0xED, 0xF0];
+        let mut img = image::RgbaImage::from_pixel(16, 16, image::Rgba([225, 225, 225, 255]));
+        for x in 6..10 {
+            for y in 6..10 {
+                img.put_pixel(x, y, image::Rgba([248, 248, 248, 255]));
+            }
+        }
+        let adjusted = raster::ensure_glyph_contrast(&mut img, &light_theme);
+        assert!(adjusted);
+        let glyph = img.get_pixel(8, 8);
+        let l = raster::rgb_to_oklch(&image::Rgb([glyph[0], glyph[1], glyph[2]])).l;
+        assert!(l < 0.4, "glyph must end dark, got L={}", l);
+    }
+
+    #[test]
+    fn glyph_contrast_leaves_clear_icons_alone() {
+        // White glyph on a dark bar already reads: no change.
+        let mut img = image::RgbaImage::from_pixel(16, 16, image::Rgba([24, 24, 24, 255]));
+        for x in 6..10 {
+            for y in 6..10 {
+                img.put_pixel(x, y, image::Rgba([250, 250, 250, 255]));
+            }
+        }
+        let before = img.clone();
+        let adjusted = raster::ensure_glyph_contrast(&mut img, &theme());
+        assert!(!adjusted);
+        assert_eq!(img, before);
     }
 
     #[test]
