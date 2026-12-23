@@ -337,7 +337,14 @@ fn build_window(app: &adw::Application, prefill: Option<String>) {
             match crate::autocolor::set_enabled(on) {
                 Ok(msg) => {
                     toast(&st, &msg);
-                    refresh_list(&st, &stack, st.selected.borrow().as_deref());
+                    // Bind the selection first: passing
+                    // st.selected.borrow() inline would hold
+                    // the RefCell borrow across refresh_list,
+                    // whose row rebuild re-enters the
+                    // row_selected handler (which borrow_muts
+                    // selected) and panics.
+                    let sel = st.selected.borrow().clone();
+                    refresh_list(&st, &stack, sel.as_deref());
                 }
                 Err(e) => {
                     toast(&st, &format!("Auto color failed: {}", e));
