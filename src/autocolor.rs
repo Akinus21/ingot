@@ -1364,8 +1364,30 @@ fn systemd_user_dir() -> PathBuf {
         .join("user")
 }
 
+/// The path the watcher unit should execute. current_exe
+/// resolves through the Homebrew symlink into the VERSIONED
+/// Cellar directory (…/Cellar/ingot/0.1.6/bin/ingot.bin),
+/// which `brew upgrade` deletes — a unit written with it
+/// dies at the next upgrade (this happened: 0.1.6 → 0.1.7
+/// left the service failing with "No such file or
+/// directory"). When the exe lives under a Cellar dir, use
+/// the prefix's stable bin/ingot symlink instead, which
+/// brew repoints on every upgrade.
+fn stable_exe_path(exe: &std::path::Path) -> PathBuf {
+    let s = exe.to_string_lossy();
+    if let Some(idx) = s.find("/Cellar/") {
+        let stable = PathBuf::from(&s[..idx]).join("bin").join("ingot");
+        if stable.exists() {
+            return stable;
+        }
+    }
+    exe.to_path_buf()
+}
+
 fn write_units() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate ingot binary: {}", e))?;
+    let exe = stable_exe_path(
+        &std::env::current_exe().map_err(|e| format!("cannot locate ingot binary: {}", e))?,
+    );
     let dir = systemd_user_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
     let service = format!(
@@ -1413,6 +1435,16 @@ fn disable_units() {
     let _ = std::fs::remove_file(dir.join("ingot-autocolor.path"));
     let _ = std::fs::remove_file(dir.join("ingot-autocolor.service"));
     let _ = systemctl(&["daemon-reload"]);
+}
+
+/// Refresh the watcher units in place (used at GUI start):
+/// rewrites them from the current binary and re-enables the
+/// path unit, so a unit written by an older build — e.g.
+/// with a since-upgraded Cellar path — heals itself.
+pub fn refresh_units() {
+    if is_enabled() {
+        let _ = enable_units();
+    }
 }
 
 /// The toggle itself. On: persist the state, install and
@@ -1586,6 +1618,17 @@ mod tests {
         let p = decoded.get_pixel(8, 8);
         assert_eq!(p[3], 255);
         assert_ne!([p[0], p[1], p[2]], [40, 80, 200], "pixel must change");
+    }
+
+    #[test]
+    fn stable_exe_path_escapes_the_cellar() {
+        // A Cellar path whose stable sibling does not exist
+        // on THIS machine falls back to the exe itself.
+        let cellar = PathBuf::from("/nonexistent/Cellar/ingot/9.9.9/bin/ingot.bin");
+        assert_eq!(stable_exe_path(&cellar), cellar);
+        // A non-Cellar path is used as-is.
+        let plain = PathBuf::from("/usr/local/bin/ingot");
+        assert_eq!(stable_exe_path(&plain), plain);
     }
 
     #[test]

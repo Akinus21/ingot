@@ -367,7 +367,11 @@ fn build_window(app: &adw::Application, prefill: Option<String>) {
 
     // Auto color catch-up: if the theme changed while Ingot
     // was closed (and the watcher missed it), apply now.
+    // Also refresh the watcher units, so one written by an
+    // older build (e.g. pointing into a since-upgraded
+    // Homebrew Cellar dir) heals itself.
     if crate::autocolor::is_enabled() {
+        crate::autocolor::refresh_units();
         let applied = crate::autocolor::load_state().applied_theme;
         if let Ok(current) = crate::autocolor::current_theme_name() {
             if applied.as_deref() != Some(current.as_str()) {
