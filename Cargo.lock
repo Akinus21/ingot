@@ -1125,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "ingot"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "dirs",
  "gtk4",
