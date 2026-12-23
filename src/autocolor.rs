@@ -66,12 +66,16 @@
 //!   manual icon edit is detected and becomes the new
 //!   original).
 //!
-//! While the toggle is on, a systemd user path unit watches
-//! colors.json and the state settings.toml (the same two
-//! triggers SprayPaint watches) and runs
-//! `ingot autocolor apply`, so theme changes recolor the
-//! icons even when Ingot's window is closed. Ingot's GUI
-//! also applies on startup when the theme has moved on.
+//! Theme changes reach Ingot through Noctalia's own
+//! theme-change hooks (`colors_changed` and
+//! `theme_mode_changed`): Noctalia runs the SprayPaint
+//! plugin's orchestrator script, which calls
+//! `ingot autocolor apply`, so icons recolor even when
+//! Ingot's window is closed. Ingot installs no watcher of
+//! its own. (Releases up to 0.1.8 used a systemd user path
+//! unit for this; those units are legacy — see
+//! `remove_legacy_units`.) Ingot's GUI also applies on
+//! startup when the theme has moved on.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -1410,8 +1414,9 @@ fn capture_and_recolor_inner(
 /// icon lives (through core's icon writer, with one cache
 /// refresh and one shell restart at the end). Returns a
 /// human summary. This is what `ingot autocolor apply` runs
-/// (from the systemd path unit, the GUI toggle, and GUI
-/// startup catch-up).
+/// (from Noctalia's theme-change hooks via the SprayPaint
+/// orchestrator script, the GUI toggle, and GUI startup
+/// catch-up).
 pub fn apply() -> Result<String, String> {
     let mut state = load_state();
     if !state.enabled {
@@ -1565,7 +1570,7 @@ pub fn forget(slug: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Toggle + systemd watcher units
+// Toggle + legacy watcher-unit cleanup
 // ---------------------------------------------------------------------------
 
 fn systemd_user_dir() -> PathBuf {
@@ -1573,48 +1578,6 @@ fn systemd_user_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("~/.config"))
         .join("systemd")
         .join("user")
-}
-
-/// The path the watcher unit should execute. current_exe
-/// resolves through the Homebrew symlink into the VERSIONED
-/// Cellar directory (…/Cellar/ingot/0.1.6/bin/ingot.bin),
-/// which `brew upgrade` deletes — a unit written with it
-/// dies at the next upgrade (this happened: 0.1.6 → 0.1.7
-/// left the service failing with "No such file or
-/// directory"). When the exe lives under a Cellar dir, use
-/// the prefix's stable bin/ingot symlink instead, which
-/// brew repoints on every upgrade.
-fn stable_exe_path(exe: &std::path::Path) -> PathBuf {
-    let s = exe.to_string_lossy();
-    if let Some(idx) = s.find("/Cellar/") {
-        let stable = PathBuf::from(&s[..idx]).join("bin").join("ingot");
-        if stable.exists() {
-            return stable;
-        }
-    }
-    exe.to_path_buf()
-}
-
-fn write_units() -> Result<(), String> {
-    let exe = stable_exe_path(
-        &std::env::current_exe().map_err(|e| format!("cannot locate ingot binary: {}", e))?,
-    );
-    let dir = systemd_user_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
-    let service = format!(
-        "[Unit]\nDescription=Ingot auto color: recolor web app icons to the Noctalia theme\n\n[Service]\nType=oneshot\nExecStart={} autocolor apply\n\n[Install]\nWantedBy=default.target\n",
-        exe.display()
-    );
-    let path_unit = format!(
-        "[Unit]\nDescription=Watch Noctalia theme changes for Ingot auto color\n\n[Path]\nPathChanged={}\nPathChanged={}\nUnit=ingot-autocolor.service\n\n[Install]\nWantedBy=default.target\n",
-        colors_json_path().display(),
-        noctalia_state_settings().display()
-    );
-    std::fs::write(dir.join("ingot-autocolor.service"), service)
-        .map_err(|e| format!("cannot write service unit: {}", e))?;
-    std::fs::write(dir.join("ingot-autocolor.path"), path_unit)
-        .map_err(|e| format!("cannot write path unit: {}", e))?;
-    Ok(())
 }
 
 fn systemctl(args: &[&str]) -> Result<(), String> {
@@ -1634,13 +1597,14 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
     }
 }
 
-fn enable_units() -> Result<(), String> {
-    write_units()?;
-    systemctl(&["daemon-reload"])?;
-    systemctl(&["enable", "--now", "ingot-autocolor.path"])
-}
-
-fn disable_units() {
+/// Remove the systemd user path/service units that releases
+/// up to 0.1.8 installed to watch for theme changes. Theme
+/// changes are delivered by Noctalia's own hooks now (see
+/// the module docs), so the units are dead weight — and a
+/// stale enabled unit would double-apply alongside the
+/// hook. Best-effort: every step ignores failure, matching
+/// the old disable path.
+fn remove_legacy_units() {
     let _ = systemctl(&["disable", "--now", "ingot-autocolor.path"]);
     let dir = systemd_user_dir();
     let _ = std::fs::remove_file(dir.join("ingot-autocolor.path"));
@@ -1648,19 +1612,19 @@ fn disable_units() {
     let _ = systemctl(&["daemon-reload"]);
 }
 
-/// Refresh the watcher units in place (used at GUI start):
-/// rewrites them from the current binary and re-enables the
-/// path unit, so a unit written by an older build — e.g.
-/// with a since-upgraded Cellar path — heals itself.
+/// GUI-start cleanup: if a pre-hook release left its
+/// watcher units behind, remove them. Ingot never creates
+/// units anymore.
 pub fn refresh_units() {
-    if is_enabled() {
-        let _ = enable_units();
+    let dir = systemd_user_dir();
+    if dir.join("ingot-autocolor.path").exists() || dir.join("ingot-autocolor.service").exists() {
+        remove_legacy_units();
     }
 }
 
-/// The toggle itself. On: persist the state, install and
-/// enable the watcher units, and apply immediately. Off:
-/// restore the original icons and remove the watcher.
+/// The toggle itself. On: persist the state, clear any
+/// legacy watcher units, and apply immediately. Off:
+/// restore the original icons and clear legacy units.
 pub fn set_enabled(on: bool) -> Result<String, String> {
     if on {
         if !noctalia_detected() {
@@ -1669,14 +1633,14 @@ pub fn set_enabled(on: bool) -> Result<String, String> {
         let mut state = load_state();
         state.enabled = true;
         save_state(&state)?;
-        enable_units()?;
+        remove_legacy_units();
         apply()
     } else {
         let summary = restore_originals()?;
         let mut state = load_state();
         state.enabled = false;
         save_state(&state)?;
-        disable_units();
+        remove_legacy_units();
         Ok(summary)
     }
 }
@@ -1829,17 +1793,6 @@ mod tests {
         let p = decoded.get_pixel(8, 8);
         assert_eq!(p[3], 255);
         assert_ne!([p[0], p[1], p[2]], [40, 80, 200], "pixel must change");
-    }
-
-    #[test]
-    fn stable_exe_path_escapes_the_cellar() {
-        // A Cellar path whose stable sibling does not exist
-        // on THIS machine falls back to the exe itself.
-        let cellar = PathBuf::from("/nonexistent/Cellar/ingot/9.9.9/bin/ingot.bin");
-        assert_eq!(stable_exe_path(&cellar), cellar);
-        // A non-Cellar path is used as-is.
-        let plain = PathBuf::from("/usr/local/bin/ingot");
-        assert_eq!(stable_exe_path(&plain), plain);
     }
 
     #[test]

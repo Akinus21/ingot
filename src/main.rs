@@ -64,10 +64,11 @@ fn looks_like_url(s: &str) -> bool {
         || (s.contains('.') && !s.chars().any(char::is_whitespace))
 }
 
-/// `ingot autocolor apply` — the headless entry point the
-/// systemd path unit runs when the Noctalia theme changes.
-/// Applies the current theme's recolor to every app (only
-/// when auto color is enabled; see src/autocolor.rs).
+/// `ingot autocolor apply` — the headless entry point that
+/// Noctalia's theme-change hooks reach (via the SprayPaint
+/// orchestrator script) when the theme changes. Applies
+/// the current theme's recolor to every app (only when
+/// auto color is enabled; see src/autocolor.rs).
 fn cli_autocolor(args: &[String]) -> ExitCode {
     match args.first().map(String::as_str) {
         Some("apply") => match autocolor::apply() {
